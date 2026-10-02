@@ -375,7 +375,26 @@ async function verifyUserAllowedInRoom(roomName, uid, dbInstance) {
     }
 }
 
-
+app.get('/api/proxy-audio', async (req, res) => {
+    const url = req.query.url;
+    if (!url) return res.status(400).send("Missing url parameter");
+    try {
+        const https = require('https');
+        https.get(url, (proxyRes) => {
+            if (proxyRes.statusCode !== 200) {
+                return res.status(proxyRes.statusCode).send("Failed to fetch from origin");
+            }
+            res.setHeader("Access-Control-Allow-Origin", "*");
+            res.setHeader("Content-Type", proxyRes.headers["content-type"] || "audio/mpeg");
+            res.setHeader("Cache-Control", "public, max-age=86400");
+            proxyRes.pipe(res);
+        }).on('error', (e) => {
+            res.status(500).send("Proxy error: " + e.message);
+        });
+    } catch (e) {
+        res.status(500).send("Proxy fetch error: " + e.message);
+    }
+});
 app.post('/api/livekit-token', async (req, res) => {
     const roomName = req.body.channelName || req.body.roomName;
     const participantId = req.body.uid || req.body.participantName;
@@ -1534,6 +1553,8 @@ async function processSingleGiftTransaction(data, ioInstance) {
     let outSenderName = "Someone";
     let outTargetName = "Someone";
     let outGiftName = name || "Gift";
+    // Capture PK score changes to mirror into RAM after transaction commits
+    let pkRamUpdate = null; // { team: 'red'|'blue', amount, targetId, auraIncrease }
 
     await db.runTransaction(async (t) => {
         const senderDoc = await t.get(senderRef);
@@ -1794,15 +1815,19 @@ async function processSingleGiftTransaction(data, ioInstance) {
                 
                 const roomExpToAdd = Math.floor(price / 10);
                 
+                // --- FIX: Accumulate ALL roomRef updates into one object ---
+                // Firestore transactions do NOT allow multiple t.update() calls on the same doc.
+                // Previously, exp update + pkState score update were separate calls, causing the
+                // second to silently fail (or override the first), leaving PK scores stuck at 0.
+                const roomUpdates = {};
+
                 if (roomExpToAdd > 0) {
                     const newTotalExp = currentTotalExp + roomExpToAdd;
-                    t.update(roomRef, {
-                        exp: newTotalExp,
-                        level: getRoomLevel(newTotalExp),
-                        dailyExp: currentDailyExp + roomExpToAdd,
-                        dailyDate: todayStr,
-                        expToday: admin.firestore.FieldValue.increment(roomExpToAdd)
-                    });
+                    roomUpdates.exp = newTotalExp;
+                    roomUpdates.level = getRoomLevel(newTotalExp);
+                    roomUpdates.dailyExp = currentDailyExp + roomExpToAdd;
+                    roomUpdates.dailyDate = todayStr;
+                    roomUpdates.expToday = admin.firestore.FieldValue.increment(roomExpToAdd);
                 }
 
                 let dailyGold = 0, weeklyGold = 0, totalGold = 0;
@@ -1826,7 +1851,7 @@ async function processSingleGiftTransaction(data, ioInstance) {
                 }, { merge: true });
 
                 if (roomData.pkState && roomData.pkState.status === 'playing' && roomData.pkState.rule === 'gifts') {
-                    const targetSeatStr = Object.keys(roomData.players || {}).find(k => roomData.players[k].id === targetId);
+                    const targetSeatStr = Object.keys(roomData.players || {}).find(k => roomData.players[k] && roomData.players[k].id === targetId);
                     
                     if (targetSeatStr) {
                         const s = parseInt(targetSeatStr);
@@ -1842,18 +1867,20 @@ async function processSingleGiftTransaction(data, ioInstance) {
                         }
 
                         if (team === 'red') {
-                            t.update(roomRef, { 'pkState.redScore': admin.firestore.FieldValue.increment(auraIncrease) });
-                            ioInstance.to(roomId).emit("voice_room_update", { type: 'PK_SCORE', team: 'red', amount: auraIncrease });
+                            roomUpdates['pkState.redScore'] = admin.firestore.FieldValue.increment(auraIncrease);
+                            ioInstance.to(roomId).emit("voice_room_update", { type: 'PK_SCORE', team: 'red', amount: auraIncrease, roomId });
+                            pkRamUpdate = { team: 'red', amount: auraIncrease, targetId };
                         } else if (team === 'blue') {
-                            t.update(roomRef, { 'pkState.blueScore': admin.firestore.FieldValue.increment(auraIncrease) });
-                            ioInstance.to(roomId).emit("voice_room_update", { type: 'PK_SCORE', team: 'blue', amount: auraIncrease });
+                            roomUpdates['pkState.blueScore'] = admin.firestore.FieldValue.increment(auraIncrease);
+                            ioInstance.to(roomId).emit("voice_room_update", { type: 'PK_SCORE', team: 'blue', amount: auraIncrease, roomId });
+                            pkRamUpdate = { team: 'blue', amount: auraIncrease, targetId };
                         }
 
                         // Track individual PK score and unlock gift if >= 100,000
                         const currentIndividualScore = (roomData.pkState.playerScores && roomData.pkState.playerScores[targetId]) || 0;
                         const newIndividualScore = currentIndividualScore + auraIncrease;
                         
-                        t.update(roomRef, { [`pkState.playerScores.${targetId}`]: admin.firestore.FieldValue.increment(auraIncrease) });
+                        roomUpdates[`pkState.playerScores.${targetId}`] = admin.firestore.FieldValue.increment(auraIncrease);
                         
                         if (currentIndividualScore < 100000 && newIndividualScore >= 100000) {
                             const unlockDuration = 3 * 24 * 60 * 60 * 1000; // 3 days
@@ -1872,6 +1899,11 @@ async function processSingleGiftTransaction(data, ioInstance) {
                             });
                         }
                     }
+                }
+
+                // Single consolidated t.update() for all room document changes
+                if (Object.keys(roomUpdates).length > 0) {
+                    t.update(roomRef, roomUpdates);
                 }
             }
 
@@ -1918,6 +1950,24 @@ async function processSingleGiftTransaction(data, ioInstance) {
             }
         }
     });
+
+    // --- MIRROR PK SCORES INTO RAM CACHE ---
+    // The Firestore transaction only updates the database. The in-memory RAM cache
+    // (activeRoomRAM) is what FULL_SYNC uses when a player rejoins. Without this,
+    // a rejoining player always sees redScore=0 / blueScore=0 because the RAM is stale.
+    if (pkRamUpdate && collectionName === 'voiceSessions' && activeRoomRAM.has(roomId)) {
+        const ramRoom = activeRoomRAM.get(roomId);
+        if (ramRoom.pkState) {
+            if (pkRamUpdate.team === 'red') {
+                ramRoom.pkState.redScore = (ramRoom.pkState.redScore || 0) + pkRamUpdate.amount;
+            } else if (pkRamUpdate.team === 'blue') {
+                ramRoom.pkState.blueScore = (ramRoom.pkState.blueScore || 0) + pkRamUpdate.amount;
+            }
+            if (!ramRoom.pkState.playerScores) ramRoom.pkState.playerScores = {};
+            ramRoom.pkState.playerScores[pkRamUpdate.targetId] = 
+                (ramRoom.pkState.playerScores[pkRamUpdate.targetId] || 0) + pkRamUpdate.amount;
+        }
+    }
 
     if (emittedChatId) {
         // Transaction succeeded — broadcast the confirmed gift to the room
