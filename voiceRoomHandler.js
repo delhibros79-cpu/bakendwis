@@ -685,6 +685,16 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                     if (!dbPlayerUserIds.includes(userId)) {
                         room.playerUserIds.push(userId);
                         room.playerCount = (room.playerCount || 0) + 1;
+                        
+                        // Force a JOIN_ROOM broadcast so existing clients update their player counts
+                        // if the original join event was missed or delayed.
+                        io.to(roomId).emit("voice_room_update", {
+                            type: 'JOIN_ROOM',
+                            roomId,
+                            userId,
+                            playerUserIds: room.playerUserIds || [],
+                            playerCount: room.playerCount || (room.playerUserIds || []).length
+                        });
                     }
                     actionTaken = 'TAKE_SEAT';
                     room.needsSync = true;
@@ -746,10 +756,13 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
 
         socket.leave(roomId);
 
+        let minutesToProcess = 0;
+        let presenceRoomId = null;
+
         if (voicePresence && voicePresence.has(socket.id)) {
             const presence = voicePresence.get(socket.id);
-            const minutes = Math.floor((Date.now() - presence.joinTime) / 60000);
-            if (minutes > 0) await processTimeExp(presence.roomId, minutes, db, admin);
+            minutesToProcess = Math.floor((Date.now() - presence.joinTime) / 60000);
+            presenceRoomId = presence.roomId;
             voicePresence.delete(socket.id);
         }
 
@@ -783,6 +796,11 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
 
             if (roomService) {
                 try { await roomService.removeParticipant(roomId, userId); } catch (e) { }
+            }
+
+            // Process time exp in the background AFTER RAM cleanup is finished and EXIT is emitted
+            if (minutesToProcess > 0 && presenceRoomId) {
+                processTimeExp(presenceRoomId, minutesToProcess, db, admin).catch(err => console.error("processTimeExp failed:", err));
             }
         } catch (err) { console.error("Voice Exit Room failed:", err); }
     });
@@ -847,6 +865,8 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
 
     socket.on("voice_action_join_room", async (data) => {
         const { roomId, userId, password, isInvite, isReconnect, autoSeat } = data;
+        let autoSeatIndex = null;
+        let isNewlyJoined = false;
 
         try {
             const room = await getRoomState(roomId, db);
@@ -873,27 +893,20 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
             }
 
             // --- FIX 1: Purge ghost players from RAM BEFORE sending FULL_SYNC ---
-            // This ensures new joiners never see stale ghost players.
             purgeGhostsFromRAM(roomId, voicePresence);
 
-            // --- FIX: Add the joining player to RAM BEFORE sending FULL_SYNC ---
-            // Previously, FULL_SYNC was sent first with the old playerUserIds (without the new joiner),
-            // then the async block added them later. This caused the joiner to see playerCount = 0
-            // (they weren't in the list yet) and all existing players to appear "unregistered" too.
             if (!room.playerUserIds) room.playerUserIds = [];
             if (!room.playerUserIds.includes(userId)) {
                 room.playerUserIds.push(userId);
                 room.playerCount = (room.playerUserIds.length);
                 room.needsSync = true;
+                isNewlyJoined = true; // Mark as a brand new entry for the UI broadcast
             }
             if (room.selfMutedUserIds) {
                 room.selfMutedUserIds = room.selfMutedUserIds.filter(id => id !== userId);
             }
 
-            // ⚡ AUTO-SEAT: Instantly assign the player to the first available seat
-            // This eliminates the extra round-trip of "enter room → look at seats → tap seat"
-            // Big apps (Yalla, Bigo) do this so the user enters the room ALREADY seated.
-            let autoSeatIndex = null;
+            // ⚡ AUTO-SEAT
             if (autoSeat && !isReconnect) {
                 if (!room.players) room.players = {};
                 const lockedSeats = room.lockedSeats || [];
@@ -901,7 +914,6 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                 const existingSeat = Object.keys(room.players).find(k => room.players[k]?.id === userId);
 
                 if (existingSeat === undefined) {
-                    // Find the first empty, unlocked seat (skip seat 0 which is typically the host seat)
                     for (let i = 1; i < numMics; i++) {
                         if (!room.players[i] && !lockedSeats.includes(i)) {
                             autoSeatIndex = i;
@@ -912,35 +924,40 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                     if (autoSeatIndex !== null) {
                         room.players[autoSeatIndex] = {
                             id: userId,
-                            username: null, // Will be enriched by the async block below
+                            username: null,
                             photoURL: null
                         };
                         room.needsSync = true;
-                        console.log(`⚡ [Auto-Seat] User ${userId} auto-seated at seat ${autoSeatIndex} in room ${roomId}`);
                     }
                 } else {
                     autoSeatIndex = parseInt(existingSeat);
                 }
             }
 
-            // 🔥 INSTANT UI UNBLOCK: Emit FULL_SYNC immediately with correct player count + seat!
+            // 🔥 INSTANT UI UNBLOCK
             socket.emit("voice_room_update", {
                 type: 'FULL_SYNC',
                 roomId: roomId,
                 selfUserId: userId,
-                autoSeatIndex: autoSeatIndex, // Client uses this to know which seat it got
+                autoSeatIndex: autoSeatIndex,
                 room: { id: roomId, ...room }
             });
 
+            // ⚡ FAST PATH JOIN_ROOM
+            io.to(roomId).emit("voice_room_update", {
+                type: 'JOIN_ROOM',
+                roomId,
+                userId,
+                confirmedPlayers: room.players || {},
+                playerUserIds: room.playerUserIds || [],
+                playerCount: room.playerCount || (room.playerUserIds || []).length
+            });
 
         } catch (e) {
             console.error("Error checking room lock:", e);
             return;
         }
 
-        // ⚡ CRITICAL: Join the Socket.IO room and set identity IMMEDIATELY
-        // so the client starts receiving all room events right away.
-        // Previously this happened AFTER the slow userProfile read.
         socket.join(roomId);
         if (userId) {
             socket.userId = userId;
@@ -951,7 +968,6 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
             voicePresence.set(socket.id, { roomId, userId, joinTime: Date.now() });
         }
 
-        // Register heartbeat on join so sweep knows this user is alive
         voiceHeartbeats.set(userId, { roomId, lastBeat: Date.now() });
 
         if (voiceDisconnectTimers.has(userId)) {
@@ -959,9 +975,6 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
             voiceDisconnectTimers.delete(userId);
         }
 
-        // ⚡ NON-BLOCKING: All remaining work happens after the client is already synced
-        // The userProfile read, playerUserIds update, VIP chat message — none of these
-        // need to complete before the player can interact with the room.
         (async () => {
             try {
                 const [room, userDoc] = await Promise.all([
@@ -971,47 +984,33 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                 if (!room) return;
                 const uData = userDoc.exists ? userDoc.data() : {};
 
-                // Update online status (fire and forget)
                 db.collection("userProfiles").doc(userId).update({
                     isOnline: true,
                     lastActive: admin.firestore.FieldValue.serverTimestamp()
                 }).catch(() => { });
 
-                if (!room.playerUserIds) room.playerUserIds = [];
-                const wasInRoom = room.playerUserIds.includes(userId);
-
-                if (!wasInRoom) {
-                    room.playerUserIds.push(userId);
-                }
-                // Always recalculate from array length for consistency
-                room.playerCount = room.playerUserIds.length;
-                if (room.selfMutedUserIds) {
-                    room.selfMutedUserIds = room.selfMutedUserIds.filter(id => id !== userId);
-                }
-
-                // ⚡ ENRICH AUTO-SEAT DATA: Now that we have user profile data,
-                // update the seat with the username and photoURL and sync again.
                 if (autoSeatIndex !== null && room.players && room.players[autoSeatIndex] && room.players[autoSeatIndex].id === userId) {
                     room.players[autoSeatIndex].username = uData.username || "User";
                     room.players[autoSeatIndex].photoURL = uData.photoURL || null;
+                    room.needsSync = true;
                 }
 
-                room.needsSync = true;
-
-                // ⚡ Broadcast JOIN_ROOM so other users see the new player instantly
-                const joinPayload = {
-                    type: 'JOIN_ROOM',
-                    roomId,
-                    userId,
-                    isVip: (uData.isVip === true || uData.isVip === "true" || (Number(uData.vipLevel) >= 1)) ? true : false,
-                    vipLevel: Number(uData.vipLevel) || 0,
-                    username: uData.username || "User",
-                    confirmedPlayers: room.players || {},
-                    playerUserIds: room.playerUserIds || [],
-                    playerCount: room.playerCount || (room.playerUserIds || []).length
-                };
-                console.log(`[VIP-DEBUG] Broadcasting JOIN_ROOM:`, JSON.stringify(joinPayload));
-                io.to(roomId).emit("voice_room_update", joinPayload);
+                // ⚡ Broadcast JOIN_ROOM for the UI entrance effect ONLY if they actually newly joined
+                if (isNewlyJoined) {
+                    const joinPayload = {
+                        type: 'JOIN_ROOM',
+                        roomId,
+                        userId,
+                        isVip: (uData.isVip === true || uData.isVip === "true") ? true : false,
+                        vipLevel: Number(uData.vipLevel) || 0,
+                        username: uData.username || "User",
+                        confirmedPlayers: room.players || {},
+                        playerUserIds: room.playerUserIds || [],
+                        playerCount: room.playerCount || (room.playerUserIds || []).length
+                    };
+                    console.log(`[VIP-DEBUG] Broadcasting UI JOIN_ROOM:`, JSON.stringify(joinPayload));
+                    io.to(roomId).emit("voice_room_update", joinPayload);
+                }
 
 
                 // --- RED PACKET SYNC FOR LATE JOINERS ---

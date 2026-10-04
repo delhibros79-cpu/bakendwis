@@ -66,7 +66,11 @@ const SERVER_FRAMES = [
     { id: '23', name: "Pankh 2", weeklyPrice: 11500 },
     { id: '25', name: "Diamond", weeklyPrice: 12500 },
     { id: '26', name: "VIP", weeklyPrice: 13000 },
-    { id: '27', name: "VIP 2", weeklyPrice: 13500 }
+    { id: '27', name: "VIP 2", weeklyPrice: 13500 },
+    { id: '29', name: "Eagle", weeklyPrice: 14000 },
+    { id: '30', name: "Gold", weeklyPrice: 14500 },
+    { id: '31', name: "Red Gold", weeklyPrice: 15000 },
+    { id: '32', name: "Greency", weeklyPrice: 15500 }
 ];
 
 
@@ -732,7 +736,9 @@ const SERVER_RINGS = [
     { id: 'ring_4', price: 111111 },
     { id: 'ring_5', price: 250000 },
     { id: 'ring_6', price: 300000 },
-    { id: 'ring_7', price: 500000 }
+    { id: 'ring_7', price: 500000 },
+    { id: 'ring_10', price: 275000 },
+    { id: 'ring_11', price: 1000000 }
 ];
 
 app.post('/api/shop/purchase-ring', async (req, res) => {

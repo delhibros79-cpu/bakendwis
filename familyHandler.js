@@ -240,14 +240,21 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 const familyData = familyDoc.data();
 
                 if (userData.familyId) throw new Error('You are already in a family');
-                if (!familyData.acceptApplications) throw new Error('This family is not accepting members');
+                if (familyData.acceptApplications === false) throw new Error('Family is private. Ask leader or deputy to join.');
                 if (familyData.memberCount >= familyData.maxMembers) throw new Error('Family is full');
 
-                // Check charm requirement
-                if (familyData.minCharmLevel > 0) {
-                    const userAura = userData.aura || 0;
-                    if (userAura < familyData.minCharmLevel) {
-                        throw new Error(`You need ${familyData.minCharmLevel}+ charm to join this family`);
+                // Check aura requirement
+                const requiredLevel = familyData.minAuraLevel || 0;
+                if (requiredLevel > 0) {
+                    const userLevel = userData.level || 0;
+                    if (userLevel < requiredLevel) {
+                        const getAuraName = (level) => {
+                            if (level >= 0 && level <= 3) return `Star ${level}`;
+                            if (level >= 4 && level <= 6) return `Diamond ${level}`;
+                            if (level >= 7 && level <= 21) return `Crown ${level}`;
+                            return `Level ${level}`;
+                        };
+                        throw new Error(`Reach ${getAuraName(requiredLevel)} to enter this family.`);
                     }
                 }
 
@@ -1063,6 +1070,47 @@ function setupFamilyRoutes(app, db, adminSdk) {
             return res.status(500).json({ error: error.message || 'Failed to cheer' });
         }
     });
+    // ==========================================
+    // POST /api/family/tasks/redeem - Redeem Family Coins for Real Coins
+    // ==========================================
+    app.post('/api/family/tasks/redeem', async (req, res) => {
+        const decoded = await verifyAuth(req, adminSdk);
+        if (!decoded) return res.status(401).json({ error: 'Unauthorized' });
+
+        const uid = decoded.uid;
+        const amount = parseInt(req.body.amount);
+
+        if (!amount || amount < 5 || amount % 5 !== 0) {
+            return res.status(400).json({ error: 'Amount must be a positive multiple of 5' });
+        }
+
+        const realCoinsToGive = amount / 5;
+
+        try {
+            const userRef = db.collection('userProfiles').doc(uid);
+            await db.runTransaction(async (t) => {
+                const userDoc = await t.get(userRef);
+                if (!userDoc.exists) throw new Error("User profile not found");
+                const userData = userDoc.data();
+                
+                const currentFamilyCoins = userData.familyCoins || 0;
+                if (currentFamilyCoins < amount) {
+                    throw new Error("Insufficient Family Coins");
+                }
+
+                t.update(userRef, {
+                    familyCoins: adminSdk.firestore.FieldValue.increment(-amount),
+                    coins: adminSdk.firestore.FieldValue.increment(realCoinsToGive)
+                });
+            });
+
+            return res.json({ success: true, redeemed: amount, received: realCoinsToGive });
+        } catch (error) {
+            console.error('Error redeeming coins:', error);
+            return res.status(500).json({ error: error.message || 'Failed to redeem coins' });
+        }
+    });
+
 
     // ==========================================
     // POST /api/family/tasks/claim — Claim task rewards
@@ -1344,25 +1392,47 @@ function setupFamilyRoutes(app, db, adminSdk) {
             const familyUpdates = {};
             
             const mediumPool = [
-                { name: 'Gold x30', type: 'gold', amount: 30, weight: 40 },
-                { name: 'Family Coins x30', type: 'familyCoins', amount: 30, weight: 40 },
-                { name: 'Rose Gift', type: 'packageGift', itemId: 'g11', amount: 1, weight: 20 },
+                { name: 'Gold x30', type: 'gold', amount: 30, weight: 35 },
+                { name: 'Family Coins x30', type: 'familyCoins', amount: 30, weight: 35 },
+                { name: 'Rose Gift', type: 'packageGift', itemId: 'g11', amount: 1, weight: 10 },
+                { name: 'Samosa Gift', type: 'packageGift', itemId: 'g30', amount: 1, weight: 5 },
+                { name: 'Bun Gift', type: 'packageGift', itemId: 'g15', amount: 1, weight: 5 },
+                { name: 'Lemon Juice', type: 'packageGift', itemId: 'g23', amount: 1, weight: 5 },
+                { name: 'Normal Chest', type: 'normalChest', amount: 1, weight: 5 },
             ];
             const advancedPool = [
-                { name: 'Gold x588', type: 'gold', amount: 588, weight: 30 },
-                { name: 'Family Coins x600', type: 'familyCoins', amount: 600, weight: 30 },
-                { name: 'Advanced Chest', type: 'advancedChest', amount: 1, weight: 15 },
-                { name: 'Rose Gift', type: 'packageGift', itemId: 'g11', amount: 1, weight: 10 },
-                { name: 'Kiss Gift', type: 'packageGift', itemId: 'g9', amount: 1, weight: 10 },
-                { name: 'Rich Boy Title (3d)', type: 'title', itemId: 'rich_boy', durationDays: 3, weight: 5 },
+                { name: 'Gold x588', type: 'gold', amount: 588, weight: 27 },
+                { name: 'Family Coins x600', type: 'familyCoins', amount: 600, weight: 27 },
+                { name: 'Rose Gift', type: 'packageGift', itemId: 'g11', amount: 1, weight: 8 },
+                { name: 'Samosa Gift', type: 'packageGift', itemId: 'g30', amount: 1, weight: 7 },
+                { name: 'Bun Gift', type: 'packageGift', itemId: 'g15', amount: 1, weight: 7 },
+                { name: 'Lemon Juice', type: 'packageGift', itemId: 'g23', amount: 1, weight: 7 },
+                { name: 'Camera', type: 'packageGift', itemId: 'g17', amount: 1, weight: 3 },
+                { name: 'Headphones', type: 'packageGift', itemId: 'g22', amount: 1, weight: 3 },
+                { name: 'Suitcase', type: 'packageGift', itemId: 'g31', amount: 1, weight: 2 },
+                { name: 'Pancake', type: 'packageGift', itemId: 'g28', amount: 1, weight: 2 },
+                { name: 'Rich Boy (3d)', type: 'title', itemId: 'rich_boy', durationDays: 3, weight: 2 },
+                { name: 'Normal Chest', type: 'normalChest', amount: 1, weight: 3 },
+                { name: 'Advanced Chest', type: 'advancedChest', amount: 1, weight: 2 },
             ];
             const superPool = [
-                { name: 'Gold x2000', type: 'gold', amount: 2000, weight: 25 },
-                { name: 'Family Coins x1800', type: 'familyCoins', amount: 1800, weight: 25 },
-                { name: 'Rare Chest', type: 'rareChest', amount: 1, weight: 15 },
-                { name: 'Rose Gift', type: 'packageGift', itemId: 'g11', amount: 1, weight: 15 },
-                { name: 'Kiss Gift', type: 'packageGift', itemId: 'g9', amount: 1, weight: 15 },
-                { name: 'Rich Boy Title (7d)', type: 'title', itemId: 'rich_boy', durationDays: 7, weight: 5 },
+                { name: 'Gold x2000', type: 'gold', amount: 2000, weight: 22 },
+                { name: 'Family Coins x1800', type: 'familyCoins', amount: 1800, weight: 22 },
+                { name: 'Rose Gift', type: 'packageGift', itemId: 'g11', amount: 1, weight: 10 },
+                { name: 'Samosa Gift', type: 'packageGift', itemId: 'g30', amount: 1, weight: 7 },
+                { name: 'Bun Gift', type: 'packageGift', itemId: 'g15', amount: 1, weight: 7 },
+                { name: 'Lemon Juice', type: 'packageGift', itemId: 'g23', amount: 1, weight: 6 },
+                { name: 'Camera', type: 'packageGift', itemId: 'g17', amount: 1, weight: 5 },
+                { name: 'Headphones', type: 'packageGift', itemId: 'g22', amount: 1, weight: 5 },
+                { name: 'Suitcase', type: 'packageGift', itemId: 'g31', amount: 1, weight: 3 },
+                { name: 'Pancake', type: 'packageGift', itemId: 'g28', amount: 1, weight: 3 },
+                { name: 'Luxury Car', type: 'packageGift', itemId: 'g4', amount: 1, weight: 2 },
+                { name: 'Red Car', type: 'packageGift', itemId: 'g8', amount: 1, weight: 2 },
+                { name: 'Rich Boy (7d)', type: 'title', itemId: 'rich_boy', durationDays: 7, weight: 1 },
+                { name: 'Normal Chest', type: 'normalChest', amount: 1, weight: 2 },
+                { name: 'Advanced Chest', type: 'advancedChest', amount: 1, weight: 1 },
+                { name: 'Rare Chest', type: 'rareChest', amount: 1, weight: 1 },
+                { name: 'Super Chest', type: 'superChest', amount: 1, weight: 1 },
             ];
 
             let pool = mediumPool;
@@ -1389,10 +1459,14 @@ function setupFamilyRoutes(app, db, adminSdk) {
                     userUpdates.coins = adminSdk.firestore.FieldValue.increment(selectedItem.amount);
                 } else if (selectedItem.type === 'familyCoins') {
                     userUpdates.familyCoins = adminSdk.firestore.FieldValue.increment(selectedItem.amount);
+                } else if (selectedItem.type === 'normalChest') {
+                    familyUpdates['inventory.normalChest'] = adminSdk.firestore.FieldValue.increment(selectedItem.amount || 1);
                 } else if (selectedItem.type === 'advancedChest') {
                     familyUpdates['inventory.advancedChest'] = adminSdk.firestore.FieldValue.increment(selectedItem.amount || 1);
                 } else if (selectedItem.type === 'rareChest') {
                     familyUpdates['inventory.rareChest'] = adminSdk.firestore.FieldValue.increment(selectedItem.amount || 1);
+                } else if (selectedItem.type === 'superChest') {
+                    familyUpdates['inventory.superChest'] = adminSdk.firestore.FieldValue.increment(selectedItem.amount || 1);
                 } else if (selectedItem.type === 'packageGift') {
                     userUpdates[`packageGifts.${selectedItem.itemId}`] = adminSdk.firestore.FieldValue.increment(selectedItem.amount || 1);
                 } else if (selectedItem.type === 'title') {
@@ -1427,6 +1501,46 @@ function setupFamilyRoutes(app, db, adminSdk) {
         } catch (error) {
             console.error('Error in gacha spin:', error);
             return res.status(500).json({ error: error.message || 'Failed to spin gacha' });
+        }
+    });
+
+    // ==========================================
+    // POST /api/family/gacha/buy-cards
+    // ==========================================
+    app.post('/api/family/gacha/buy-cards', async (req, res) => {
+        const decoded = await verifyAuth(req, adminSdk);
+        if (!decoded) return res.status(401).json({ error: 'Unauthorized' });
+
+        const uid = decoded.uid;
+        const { count } = req.body;
+        if (!count || count < 1) return res.status(400).json({ error: 'Invalid card count' });
+
+        const costPerCard = 500;
+        const totalCost = costPerCard * count;
+
+        try {
+            const userRef = db.collection('userProfiles').doc(uid);
+            
+            await db.runTransaction(async (t) => {
+                const userDoc = await t.get(userRef);
+                if (!userDoc.exists) throw new Error('User not found');
+                const userData = userDoc.data();
+                const coins = userData.coins || 0;
+                
+                if (coins < totalCost) {
+                    throw new Error(`Not enough coins. You need ${totalCost.toLocaleString()} coins to buy ${count} cards.`);
+                }
+                
+                t.update(userRef, {
+                    coins: adminSdk.firestore.FieldValue.increment(-totalCost),
+                    gachaCards: adminSdk.firestore.FieldValue.increment(count)
+                });
+            });
+
+            return res.json({ success: true, message: `Successfully bought ${count} Gacha Cards!` });
+        } catch (error) {
+            console.error('Error buying gacha cards:', error);
+            return res.status(400).json({ error: error.message });
         }
     });
 
