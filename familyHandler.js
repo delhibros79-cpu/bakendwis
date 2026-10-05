@@ -246,7 +246,36 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 // Check aura requirement
                 const requiredLevel = familyData.minAuraLevel || 0;
                 if (requiredLevel > 0) {
-                    const userLevel = userData.level || 0;
+                    const userAura = userData.aura || 0;
+                    
+                    const AURA_LEVELS = [
+                        { min: 360000000, level: 21 },
+                        { min: 240000000, level: 20 },
+                        { min: 120000000, level: 19 },
+                        { min: 86000000, level: 18 },
+                        { min: 48000000, level: 17 },
+                        { min: 26000000, level: 16 },
+                        { min: 16000000, level: 15 },
+                        { min: 12000000, level: 14 },
+                        { min: 8500000, level: 13 },
+                        { min: 6000000, level: 12 },
+                        { min: 3500000, level: 11 },
+                        { min: 2000000, level: 10 },
+                        { min: 1000000, level: 9 },
+                        { min: 500000, level: 8 },
+                        { min: 300000, level: 7 },
+                        { min: 160000, level: 6 },
+                        { min: 80000, level: 5 },
+                        { min: 30000, level: 4 },
+                        { min: 12000, level: 3 },
+                        { min: 4000, level: 2 },
+                        { min: 1000, level: 1 },
+                        { min: 0, level: 0 }
+                    ];
+                    
+                    const auraLvlObj = AURA_LEVELS.find(lvl => userAura >= lvl.min) || AURA_LEVELS[AURA_LEVELS.length - 1];
+                    const userLevel = auraLvlObj.level;
+
                     if (userLevel < requiredLevel) {
                         const getAuraName = (level) => {
                             if (level >= 0 && level <= 3) return `Star ${level}`;
@@ -254,7 +283,7 @@ function setupFamilyRoutes(app, db, adminSdk) {
                             if (level >= 7 && level <= 21) return `Crown ${level}`;
                             return `Level ${level}`;
                         };
-                        throw new Error(`Reach ${getAuraName(requiredLevel)} to enter this family.`);
+                        throw new Error(`First reach ${getAuraName(requiredLevel)} to enter this family.`);
                     }
                 }
 
@@ -1432,7 +1461,6 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 { name: 'Normal Chest', type: 'normalChest', amount: 1, weight: 2 },
                 { name: 'Advanced Chest', type: 'advancedChest', amount: 1, weight: 1 },
                 { name: 'Rare Chest', type: 'rareChest', amount: 1, weight: 1 },
-                { name: 'Super Chest', type: 'superChest', amount: 1, weight: 1 },
             ];
 
             let pool = mediumPool;
@@ -1632,14 +1660,38 @@ function setupFamilyRoutes(app, db, adminSdk) {
 
         if (!targetUid || !chestKey) return res.status(400).json({ error: 'Missing targetUid or chestKey' });
 
-        const CHEST_REWARDS = {
-            'normalChest': 500,
-            'advancedChest': 2000,
-            'rareChest': 5000,
-            'superChest': 12000
+        const CHEST_BUNDLES = {
+            'normalChest': {
+                coins: 1500,
+                familyCoins: 1500,
+                frame: { id: '1', days: 3 },
+                gifts: [{ id: 'g9', qty: 2 }, { id: 'g27', qty: 1 }],
+                rings: []
+            },
+            'advancedChest': {
+                coins: 3000,
+                familyCoins: 3000,
+                frame: { id: '2', days: 3 },
+                gifts: [{ id: 'g8', qty: 2 }, { id: 'g10', qty: 2 }, { id: 'g20', qty: 2 }, { id: 'g27', qty: 1 }],
+                rings: []
+            },
+            'rareChest': {
+                coins: 8000,
+                familyCoins: 8000,
+                frame: { id: '14', days: 30 },
+                gifts: [{ id: 'g7', qty: 1 }],
+                rings: ['ring_9']
+            },
+            'superChest': {
+                coins: 20000,
+                familyCoins: 20000,
+                frame: { id: '15', days: 30 },
+                gifts: [{ id: 'g13', qty: 1 }],
+                rings: ['ring_8']
+            }
         };
 
-        if (!CHEST_REWARDS[chestKey]) {
+        if (!CHEST_BUNDLES[chestKey]) {
             return res.status(400).json({ error: 'Invalid chest type' });
         }
 
@@ -1675,7 +1727,7 @@ function setupFamilyRoutes(app, db, adminSdk) {
                     throw new Error(`The family does not have any ${chestKey} left`);
                 }
 
-                const rewardCoins = CHEST_REWARDS[chestKey];
+                const bundle = CHEST_BUNDLES[chestKey];
 
                 // Deduct chest from family
                 t.update(familyRef, {
@@ -1683,16 +1735,45 @@ function setupFamilyRoutes(app, db, adminSdk) {
                     updatedAt: adminSdk.firestore.FieldValue.serverTimestamp()
                 });
 
-                // Add coins to target user
-                t.update(db.collection('userProfiles').doc(targetUid), {
-                    coins: adminSdk.firestore.FieldValue.increment(rewardCoins)
-                });
+                // Prepare target user updates
+                const targetUpdates = {
+                    coins: adminSdk.firestore.FieldValue.increment(bundle.coins),
+                    familyCoins: adminSdk.firestore.FieldValue.increment(bundle.familyCoins)
+                };
 
-                // Add to ledger
+                // Add Frame
+                if (bundle.frame) {
+                    const expiryAdd = bundle.frame.days * 24 * 60 * 60 * 1000;
+                    const currentExpiryData = targetData.ownedFramesExpiry || {};
+                    let newExpiryTime = Date.now() + expiryAdd;
+                    if (currentExpiryData[bundle.frame.id] && currentExpiryData[bundle.frame.id] > Date.now()) {
+                        newExpiryTime = currentExpiryData[bundle.frame.id] + expiryAdd;
+                    }
+                    targetUpdates[`ownedFramesExpiry.${bundle.frame.id}`] = newExpiryTime;
+                    targetUpdates.ownedFrameIds = adminSdk.firestore.FieldValue.arrayUnion(bundle.frame.id);
+                }
+
+                // Add Gifts
+                if (bundle.gifts && bundle.gifts.length > 0) {
+                    for (const gift of bundle.gifts) {
+                        targetUpdates[`packageGifts.${gift.id}`] = adminSdk.firestore.FieldValue.increment(gift.qty);
+                    }
+                }
+
+                // Add Rings
+                if (bundle.rings && bundle.rings.length > 0) {
+                    for (const ring of bundle.rings) {
+                        targetUpdates.ownedRings = adminSdk.firestore.FieldValue.arrayUnion(ring);
+                    }
+                }
+
+                t.update(db.collection('userProfiles').doc(targetUid), targetUpdates);
+
+                // Add to ledger for coins
                 const ledgerRef = db.collection('coinLedger').doc();
                 t.set(ledgerRef, {
                     userId: targetUid,
-                    amount: rewardCoins,
+                    amount: bundle.coins,
                     type: 'family_chest_reward',
                     desc: `Received ${chestKey} reward from family`,
                     timestamp: adminSdk.firestore.FieldValue.serverTimestamp()
@@ -1703,11 +1784,11 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 t.set(newsRef, {
                     id: newsRef.id,
                     type: 'chest_reward',
-                    message: `${callerData.username || 'A leader'} rewarded ${targetData.username || 'a member'} with a ${chestKey.replace('Chest', ' Chest')} (${rewardCoins} coins)!`,
+                    message: `${callerData.username || 'A leader'} rewarded ${targetData.username || 'a member'} with a ${chestKey.replace('Chest', ' Chest')} bundle!`,
                     createdAt: adminSdk.firestore.FieldValue.serverTimestamp()
                 });
 
-                successMessage = `Sent ${chestKey} to ${targetData.username || 'member'} and rewarded ${rewardCoins} coins!`;
+                successMessage = `Sent ${chestKey} bundle to ${targetData.username || 'member'} successfully!`;
             });
 
             return res.json({ success: true, message: successMessage });

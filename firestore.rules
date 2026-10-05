@@ -361,9 +361,8 @@ service cloud.firestore {
       allow update: if isParticipant();
       allow get: if isParticipant() || isParticipantInPath();
       
-      // ✅ SECURED: Using isParticipant() matches the client's where('participants', 'array-contains', user.uid) query!
       allow list: if isParticipant();
-      allow delete: if false;
+      allow delete: if isParticipant();
 
       match /messages/{messageId} {
         allow read, list: if isParticipantInPath() || isParticipant();
