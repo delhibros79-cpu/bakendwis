@@ -2,18 +2,22 @@ const admin = require("firebase-admin");
 const wordBank = require("./word-bank");
 const { _updatePlayerStatsOnGameEnd, calculateVoteResult, createOrderedTurnList } = require("./utils/gameHelpers");
 
-async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db) {
+async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db, io) {
     if (!before || !after) return null;
 
     const sendSystemMessage = async (sessionId, messageText) => {
         if (!messageText) return;
         try {
-            await db.collection("gameSessions").doc(sessionId).collection("chatMessages").add({
-                gameSessionId: sessionId,
-                senderUserId: 'system',
-                messageText: `🔔 ${messageText}`,
-                sentAt: admin.firestore.FieldValue.serverTimestamp(),
-            });
+            if (io) {
+                io.to(sessionId).emit("receive_message", {
+                    id: Date.now().toString() + Math.random().toString(36).substring(2, 7),
+                    roomId: sessionId,
+                    senderUserId: 'system',
+                    messageText: `🔔 ${messageText}`,
+                    sentAt: Date.now(),
+                    isSystem: true
+                });
+            }
         } catch (e) {
             console.error(`Failed to send system message to ${sessionId}:`, e);
         }
@@ -43,13 +47,6 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
         return true;
     };
 
-    // --- NEW HELPER: GENERATE SECURE BOT AUDIO PROXY URL ---
-    const getBotAudioUrl = (botId, category, villagerWord, spyWord, roundNumber, turnIndex) => {
-        // 🛑 STRICT SECURITY: Return secure proxy URL so secret words (villagerWord_spyWord) are never exposed to clients via Firestore document inspection!
-        const backendHost = process.env.BACKEND_URL || "https://who-is-spy-backend.duckdns.org";
-        return `${backendHost}/api/bot-audio?sessionId=${encodeURIComponent(sessionId)}&gameId=${encodeURIComponent(gameId)}&botId=${encodeURIComponent(botId)}&roundNumber=${roundNumber}&turnIndex=${turnIndex}&t=${Date.now()}`;
-    };
-
     // --- 0. HANDLE INSTANT SKIP TURN REQUEST ---
     if (after.skipTurnOf && before.skipTurnOf !== after.skipTurnOf) {
         const currentTurnPlayer = after.turnOrder[after.currentPlayerIndex || 0];
@@ -72,14 +69,6 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
             if (nextIndex < turnOrder.length) {
                 updateData.currentPlayerIndex = nextIndex;
                 updateData.descriptionTurnEndsAt = admin.firestore.FieldValue.serverTimestamp();
-                
-                // Check if skipped to a bot
-                const nextSpeakerId = turnOrder[nextIndex];
-                const speakerProfile = await db.collection('userProfiles').doc(nextSpeakerId).get();
-                if (speakerProfile.data()?.isBot) {
-                    updateData.currentBotAudioUrl = getBotAudioUrl(nextSpeakerId, after.gameData.category, after.gameData.villagerWord, after.gameData.spyWord, after.currentRoundNumber || 1, nextIndex);
-                }
-
             } else {
                 if (after.status === 'pk_describing') {
                     updateData.status = 'pk_voting';
@@ -179,14 +168,9 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
         await new Promise(r => setTimeout(r, 3000));
         if (!(await isStillValid('describing_intro'))) return null;
         
-        let botAudio = null;
         const firstPlayerId = after.turnOrder?.[0];
         
         if (firstPlayerId) {
-            const speakerProfile = await db.collection('userProfiles').doc(firstPlayerId).get();
-            if (speakerProfile.data()?.isBot) {
-                botAudio = getBotAudioUrl(firstPlayerId, after.gameData.category, after.gameData.villagerWord, after.gameData.spyWord, after.currentRoundNumber || 1, 0);
-            }
             const usernameMap = await getUsernames([firstPlayerId]);
             const firstPlayerName = usernameMap.get(firstPlayerId) || 'The first player';
             await sendSystemMessage(sessionId, `Round ${after.currentRoundNumber || 1} description has started. ${firstPlayerName} will speak first.`);
@@ -195,11 +179,9 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
         const updateData = { 
             status: 'describing', 
             currentPlayerIndex: 0, 
-            descriptionTurnEndsAt: admin.firestore.FieldValue.serverTimestamp() 
+            descriptionTurnEndsAt: admin.firestore.FieldValue.serverTimestamp(),
+            currentBotAudioUrl: admin.firestore.FieldValue.delete()
         };
-        
-        if (botAudio) updateData.currentBotAudioUrl = botAudio;
-        else updateData.currentBotAudioUrl = admin.firestore.FieldValue.delete();
 
         await gameRef.update(updateData);
         return null;
@@ -221,9 +203,18 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
         
         const isQuit = playersMap[seatIndex]?.quit === true;
         const isOffline = playersMap[seatIndex]?.offline === true;
+
+        // Check if the current speaker is a bot
+        let isBotSpeaker = false;
+        if (currentSpeakerId) {
+            try {
+                const speakerProfile = await db.collection('userProfiles').doc(currentSpeakerId).get();
+                isBotSpeaker = speakerProfile.data()?.isBot === true;
+            } catch (e) {}
+        }
         
-        // If offline or quit, turn is 3 seconds. Otherwise, normal 20 seconds.
-        const waitTime = (isQuit || isOffline) ? 3000 : 20000;
+        // If offline or quit: 3 seconds. If bot: 5 seconds. If real player: 20 seconds.
+        const waitTime = (isQuit || isOffline) ? 3000 : (isBotSpeaker ? 5000 : 20000);
         
         await new Promise(r => setTimeout(r, waitTime));
         
@@ -239,21 +230,11 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
         }
 
         if (nextIndex < turnOrder.length) {
-            const nextSpeakerId = turnOrder[nextIndex];
-            let botAudio = null;
-            
-            const speakerProfile = await db.collection('userProfiles').doc(nextSpeakerId).get();
-            if (speakerProfile.data()?.isBot) {
-                botAudio = getBotAudioUrl(nextSpeakerId, after.gameData.category, after.gameData.villagerWord, after.gameData.spyWord, after.currentRoundNumber || 1, nextIndex);
-            }
-
             const updatePayload = {
                 currentPlayerIndex: nextIndex,
-                descriptionTurnEndsAt: admin.firestore.FieldValue.serverTimestamp()
+                descriptionTurnEndsAt: admin.firestore.FieldValue.serverTimestamp(),
+                currentBotAudioUrl: admin.firestore.FieldValue.delete()
             };
-            
-            if (botAudio) updatePayload.currentBotAudioUrl = botAudio;
-            else updatePayload.currentBotAudioUrl = admin.firestore.FieldValue.delete();
             
             await gameRef.update(updatePayload);
         } else {
@@ -444,7 +425,9 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
             }
 
             const sessionDoc = await db.collection("gameSessions").doc(sessionId).get();
-            const allOutOfPlay = [...new Set([...(after.eliminatedPlayerIds || [])])];
+            const playersMap = sessionDoc.data()?.players || {};
+            const quitPlayerIds = Object.keys(playersMap).filter(k => playersMap[k]?.quit).map(k => playersMap[k].id);
+            const allOutOfPlay = [...new Set([...(after.eliminatedPlayerIds || []), ...quitPlayerIds])];
             const activeParticipants = after.participants.filter(p => !allOutOfPlay.includes(p));
 
             await gameRef.update({
@@ -471,9 +454,19 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
         const sessionData = sessionDoc.data() || {};
         const playersMap = sessionData.players || {};
 
+        const remainingSeatedIds = [];
+        Object.keys(playersMap).forEach(seatIndex => {
+            const p = playersMap[seatIndex];
+            if (p && !p.quit && p.id) {
+                remainingSeatedIds.push(p.id);
+            }
+        });
+
         const sessionUpdates = {
             status: 'pending',
             readyPlayers: [],
+            seatedPlayerUserIds: remainingSeatedIds,
+            emptySeats: Math.max(0, (sessionData.maxPlayers || 6) - remainingSeatedIds.length),
         };
 
         Object.keys(playersMap).forEach(seatIndex => {

@@ -74,6 +74,22 @@ function getMaxMembersForLevel(level) {
     return lvl ? lvl.maxMembers : 30;
 }
 
+// Securely determine a member's authentic role from family document & members collection
+async function getMemberRealRole(familyRef, familyData, userId) {
+    if (familyData && familyData.leaderId === userId) return 'leader';
+    if (familyData && Array.isArray(familyData.deputyIds) && familyData.deputyIds.includes(userId)) return 'deputy';
+    if (familyData && Array.isArray(familyData.adminIds) && familyData.adminIds.includes(userId)) return 'admin';
+    try {
+        const memberDoc = await familyRef.collection('members').doc(userId).get();
+        if (memberDoc.exists) {
+            return memberDoc.data().role || 'member';
+        }
+    } catch (e) {
+        console.error('Error fetching member real role:', e);
+    }
+    return 'member';
+}
+
 // --- SETUP ROUTES ---
 function setupFamilyRoutes(app, db, adminSdk) {
 
@@ -533,18 +549,31 @@ function setupFamilyRoutes(app, db, adminSdk) {
             if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
             const familyData = familyDoc.data();
 
-            // Permission check: only leader and deputies can kick
-            const callerRole = ROLE_HIERARCHY[userData.familyRole] || 0;
-            if (callerRole < ROLE_HIERARCHY['deputy']) {
-                return res.status(403).json({ error: 'Only leaders and deputies can kick members' });
+            // 1. ABSOLUTE LEADER PROTECTION: Leader cannot be kicked under any circumstance
+            if (familyData.leaderId === targetUserId) {
+                return res.status(403).json({ error: 'The family leader cannot be kicked under any circumstances.' });
             }
 
-            // Can't kick someone of equal or higher rank
+            // 2. Caller authentic role check
+            const callerRole = await getMemberRealRole(familyRef, familyData, uid);
+            const callerRoleLevel = ROLE_HIERARCHY[callerRole] || 1;
+
+            // Only Leader (4), Deputy (3), and Admin (2) can kick
+            if (callerRoleLevel < ROLE_HIERARCHY['admin']) {
+                return res.status(403).json({ error: 'Only admins, deputies, and the leader can kick members' });
+            }
+
+            // 3. Target authentic role check
             const targetMemberDoc = await familyRef.collection('members').doc(targetUserId).get();
             if (!targetMemberDoc.exists) return res.status(404).json({ error: 'Target is not a member of this family' });
-            const targetRole = ROLE_HIERARCHY[targetMemberDoc.data().role] || 0;
+            const targetRole = await getMemberRealRole(familyRef, familyData, targetUserId);
+            const targetRoleLevel = ROLE_HIERARCHY[targetRole] || 1;
 
-            if (targetRole >= callerRole) {
+            // 4. Strict Hierarchy: Caller rank MUST be strictly greater than target rank
+            // Leader (4) > Deputy (3), Admin (2), Member (1) -> OK
+            // Deputy (3) > Admin (2), Member (1) -> OK (cannot kick Leader or Deputy)
+            // Admin (2) > Member (1) -> OK (cannot kick Leader, Deputy, or Admin)
+            if (callerRoleLevel <= targetRoleLevel) {
                 return res.status(403).json({ error: 'Cannot kick a member with equal or higher rank' });
             }
 
@@ -559,10 +588,10 @@ function setupFamilyRoutes(app, db, adminSdk) {
                     memberCount: adminSdk.firestore.FieldValue.increment(-1),
                     updatedAt: now,
                 };
-                if (familyData.deputyIds.includes(targetUserId)) {
+                if (familyData.deputyIds && familyData.deputyIds.includes(targetUserId)) {
                     updateFields.deputyIds = adminSdk.firestore.FieldValue.arrayRemove(targetUserId);
                 }
-                if (familyData.adminIds.includes(targetUserId)) {
+                if (familyData.adminIds && familyData.adminIds.includes(targetUserId)) {
                     updateFields.adminIds = adminSdk.firestore.FieldValue.arrayRemove(targetUserId);
                 }
 
@@ -585,7 +614,7 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 });
             });
 
-            console.log(`🦵 User ${uid} kicked ${targetUserId} from family ${familyId}`);
+            console.log(`🦵 User ${uid} (${callerRole}) kicked ${targetUserId} (${targetRole}) from family ${familyId}`);
             return res.json({ success: true });
 
         } catch (error) {
@@ -606,6 +635,7 @@ function setupFamilyRoutes(app, db, adminSdk) {
 
         if (!targetUserId || !newRole) return res.status(400).json({ error: 'Target user and new role required' });
         if (!['deputy', 'admin', 'member'].includes(newRole)) return res.status(400).json({ error: 'Invalid role' });
+        if (targetUserId === uid) return res.status(400).json({ error: 'Cannot change your own role' });
 
         try {
             const userDoc = await db.collection('userProfiles').doc(uid).get();
@@ -619,22 +649,41 @@ function setupFamilyRoutes(app, db, adminSdk) {
             if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
             const familyData = familyDoc.data();
 
-            // Only leader can promote to deputy; leader/deputy can promote to admin
-            const callerRole = ROLE_HIERARCHY[userData.familyRole] || 0;
-            const targetNewRole = ROLE_HIERARCHY[newRole] || 0;
+            // 1. ABSOLUTE LEADER IMMUNITY: Leader role cannot be modified
+            if (familyData.leaderId === targetUserId) {
+                return res.status(403).json({ error: 'The family leader cannot be modified.' });
+            }
 
-            if (callerRole <= targetNewRole) {
-                return res.status(403).json({ error: 'Cannot promote to a role equal or higher than your own' });
+            // 2. Caller authentic role
+            const callerRole = await getMemberRealRole(familyRef, familyData, uid);
+            const callerRoleLevel = ROLE_HIERARCHY[callerRole] || 1;
+
+            // Target's authentic current role
+            const targetMemberDoc = await familyRef.collection('members').doc(targetUserId).get();
+            if (!targetMemberDoc.exists) return res.status(404).json({ error: 'Target is not a family member' });
+            const oldRole = await getMemberRealRole(familyRef, familyData, targetUserId);
+            const targetCurrentRoleLevel = ROLE_HIERARCHY[oldRole] || 1;
+            const targetNewRoleLevel = ROLE_HIERARCHY[newRole] || 1;
+
+            // 3. Caller rank must be strictly higher than target's current rank
+            if (callerRoleLevel <= targetCurrentRoleLevel) {
+                return res.status(403).json({ error: 'Cannot modify a member with equal or higher rank than your own' });
+            }
+
+            // 4. Caller rank must be strictly higher than the new role being assigned
+            if (callerRoleLevel <= targetNewRoleLevel) {
+                return res.status(403).json({ error: 'Cannot assign a role equal or higher than your own' });
+            }
+
+            // 5. Only Leader can assign or remove Deputies
+            if ((newRole === 'deputy' || oldRole === 'deputy') && callerRole !== 'leader') {
+                return res.status(403).json({ error: 'Only the leader can assign or remove deputies' });
             }
 
             // Check deputy limit (max 4 deputies)
-            if (newRole === 'deputy' && familyData.deputyIds.length >= 4) {
+            if (newRole === 'deputy' && (familyData.deputyIds || []).length >= 4) {
                 return res.status(400).json({ error: 'Maximum 4 deputies allowed' });
             }
-
-            const targetMemberDoc = await familyRef.collection('members').doc(targetUserId).get();
-            if (!targetMemberDoc.exists) return res.status(404).json({ error: 'Target is not a family member' });
-            const oldRole = targetMemberDoc.data().role;
 
             const targetUserDoc = await db.collection('userProfiles').doc(targetUserId).get();
             const targetUsername = targetUserDoc.exists ? targetUserDoc.data().username : 'Unknown';
@@ -685,7 +734,7 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 });
             });
 
-            console.log(`⬆️ User ${uid} promoted ${targetUserId} to ${newRole}`);
+            console.log(`⬆️ User ${uid} (${callerRole}) set ${targetUserId} as ${newRole}`);
             return res.json({ success: true });
 
         } catch (error) {
@@ -709,15 +758,13 @@ function setupFamilyRoutes(app, db, adminSdk) {
         try {
             const userDoc = await db.collection('userProfiles').doc(uid).get();
             if (!userDoc.exists) return res.status(404).json({ error: 'User not found' });
-            const userData = userDoc.data();
-            if (!userData.familyId) return res.status(400).json({ error: 'Not in a family' });
-            if (userData.familyRole !== 'leader') return res.status(403).json({ error: 'Only the leader can transfer leadership' });
-
             const familyId = userData.familyId;
             const familyRef = db.collection('families').doc(familyId);
             const familyDoc = await familyRef.get();
             if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
             const familyData = familyDoc.data();
+
+            if (familyData.leaderId !== uid) return res.status(403).json({ error: 'Only the actual family leader can transfer leadership' });
 
             if (!familyData.memberIds.includes(targetUserId)) {
                 return res.status(400).json({ error: 'Target is not a member of this family' });
@@ -930,15 +977,13 @@ function setupFamilyRoutes(app, db, adminSdk) {
         try {
             const userDoc = await db.collection('userProfiles').doc(uid).get();
             if (!userDoc.exists) return res.status(404).json({ error: 'User not found' });
-            const userData = userDoc.data();
-            if (!userData.familyId) return res.status(400).json({ error: 'Not in a family' });
-            if (userData.familyRole !== 'leader') return res.status(403).json({ error: 'Only the leader can disband' });
-
             const familyId = userData.familyId;
             const familyRef = db.collection('families').doc(familyId);
             const familyDoc = await familyRef.get();
             if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
             const familyData = familyDoc.data();
+
+            if (familyData.leaderId !== uid) return res.status(403).json({ error: 'Only the actual family leader can disband the family' });
 
             // Clear all members' family fields
             const batch = db.batch();
@@ -1592,33 +1637,45 @@ function setupFamilyRoutes(app, db, adminSdk) {
             if (!callerData.familyId) return res.status(400).json({ error: 'Not in a family' });
 
             const familyId = callerData.familyId;
-            const callerRoleStr = callerData.familyRole || 'member';
-            const callerRoleLevel = ROLE_HIERARCHY[callerRoleStr] || 1;
+            const familyRef = db.collection('families').doc(familyId);
+            const familyDoc = await familyRef.get();
+            if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
+            const familyData = familyDoc.data();
 
-            // Permissions
-            if (newRole === 'deputy' && callerRoleStr !== 'leader') {
-                return res.status(403).json({ error: 'Only leader can assign deputies' });
+            // 1. ABSOLUTE LEADER IMMUNITY: Leader role cannot be modified
+            if (familyData.leaderId === targetUid) {
+                return res.status(403).json({ error: 'The family leader cannot be modified.' });
             }
-            if (newRole === 'admin' && callerRoleLevel < ROLE_HIERARCHY['deputy']) {
-                return res.status(403).json({ error: 'Only leader or deputy can assign admins' });
+
+            // 2. Caller authentic role
+            const callerRole = await getMemberRealRole(familyRef, familyData, uid);
+            const callerRoleLevel = ROLE_HIERARCHY[callerRole] || 1;
+
+            // Target authentic current role
+            const targetMemberDoc = await familyRef.collection('members').doc(targetUid).get();
+            if (!targetMemberDoc.exists) return res.status(404).json({ error: 'Target user is not in your family' });
+            const targetCurrentRole = await getMemberRealRole(familyRef, familyData, targetUid);
+            const targetCurrentRoleLevel = ROLE_HIERARCHY[targetCurrentRole] || 1;
+            const targetNewRoleLevel = ROLE_HIERARCHY[newRole] || 1;
+
+            // 3. Permissions check
+            if (callerRoleLevel <= targetCurrentRoleLevel) {
+                return res.status(403).json({ error: 'Cannot modify a member with equal or higher rank than your own' });
             }
-            if (newRole === 'member' && callerRoleLevel < ROLE_HIERARCHY['deputy']) {
-                return res.status(403).json({ error: 'Only leader or deputy can demote roles' });
+            if (callerRoleLevel <= targetNewRoleLevel) {
+                return res.status(403).json({ error: 'Cannot assign a role equal or higher than your own' });
+            }
+            if ((newRole === 'deputy' || targetCurrentRole === 'deputy') && callerRole !== 'leader') {
+                return res.status(403).json({ error: 'Only the leader can assign or remove deputies' });
+            }
+
+            // Check deputy limit
+            if (newRole === 'deputy' && (familyData.deputyIds || []).length >= 4) {
+                return res.status(400).json({ error: 'Maximum 4 deputies allowed' });
             }
 
             const targetUserDoc = await db.collection('userProfiles').doc(targetUid).get();
             const targetData = targetUserDoc.data() || {};
-            if (targetData.familyId !== familyId) return res.status(400).json({ error: 'Target user is not in your family' });
-
-            const targetRoleStr = targetData.familyRole || 'member';
-            const targetRoleLevel = ROLE_HIERARCHY[targetRoleStr] || 1;
-
-            if (callerRoleLevel <= targetRoleLevel) {
-                return res.status(403).json({ error: 'Cannot modify a role equal or higher than your own' });
-            }
-            if (newRole === 'member' && callerRoleLevel <= targetRoleLevel) {
-                 return res.status(403).json({ error: 'Cannot demote a role equal or higher than your own' });
-            }
 
             const batch = db.batch();
             
@@ -1627,14 +1684,34 @@ function setupFamilyRoutes(app, db, adminSdk) {
             batch.update(userRef, { familyRole: newRole });
 
             // 2. Update family member doc
-            const memberRef = db.collection('families').doc(familyId).collection('members').doc(targetUid);
+            const memberRef = familyRef.collection('members').doc(targetUid);
             batch.update(memberRef, { role: newRole });
 
-            // 3. System news
-            const newsRef = db.collection('families').doc(familyId).collection('news').doc();
+            // 3. Update family arrays
+            const familyUpdates = { updatedAt: adminSdk.firestore.FieldValue.serverTimestamp() };
+            if (targetCurrentRole === 'deputy') {
+                familyUpdates.deputyIds = adminSdk.firestore.FieldValue.arrayRemove(targetUid);
+            }
+            if (targetCurrentRole === 'admin') {
+                familyUpdates.adminIds = adminSdk.firestore.FieldValue.arrayRemove(targetUid);
+            }
+            if (newRole === 'deputy') {
+                familyUpdates.deputyIds = adminSdk.firestore.FieldValue.arrayUnion(targetUid);
+            }
+            if (newRole === 'admin') {
+                familyUpdates.adminIds = adminSdk.firestore.FieldValue.arrayUnion(targetUid);
+            }
+            batch.update(familyRef, familyUpdates);
+
+            // 4. System news
+            const newsRef = familyRef.collection('news').doc();
             batch.set(newsRef, {
                 id: newsRef.id,
                 type: 'upgrade',
+                actorId: uid,
+                actorName: callerData.username || 'Unknown',
+                targetId: targetUid,
+                targetName: targetData.username || 'Unknown',
                 message: `${targetData.username || 'A member'} has been assigned the role of ${newRole.toUpperCase()}.`,
                 createdAt: adminSdk.firestore.FieldValue.serverTimestamp()
             });

@@ -593,6 +593,69 @@ function startCronJobs(db) {
             console.error('❌ Error calculating family ranks:', error);
         }
     });
+
+    // ==========================================
+    // PERMANENT ACCOUNT DELETION (Expired 7-Day Grace Periods)
+    // Runs once daily at 03:00 AM to permanently finalize expired account deletions
+    // ==========================================
+    cron.schedule('0 3 * * *', async () => {
+        try {
+            const now = Date.now();
+            const snapshot = await db.collection('userProfiles')
+                .where('isPendingDeletion', '==', true)
+                .where('deletionScheduledAt', '<=', now)
+                .get();
+
+            if (snapshot.empty) return;
+
+            console.log(`🗑️ Found ${snapshot.size} expired account(s) ready for permanent deletion.`);
+
+            for (const profileDoc of snapshot.docs) {
+                const uid = profileDoc.id;
+                try {
+                    // 1. Soft Delete & Anonymize User Profile permanently
+                    await db.collection('userProfiles').doc(uid).update({
+                        username: 'Deleted User',
+                        photoURL: '',
+                        isDeleted: true,
+                        isPendingDeletion: false,
+                        deletionScheduledAt: admin.firestore.FieldValue.delete(),
+                        deletionRequestedAt: admin.firestore.FieldValue.delete(),
+                        mobileNumber: admin.firestore.FieldValue.delete(),
+                        gmailId: admin.firestore.FieldValue.delete(),
+                        deviceId: admin.firestore.FieldValue.delete(),
+                        lastKnownIp: admin.firestore.FieldValue.delete()
+                    });
+
+                    // 2. Anonymize Embedded Snaps
+                    const snapsSnapshot = await db.collection('snaps').where('userId', '==', uid).get();
+                    if (!snapsSnapshot.empty) {
+                        const batch = db.batch();
+                        snapsSnapshot.docs.forEach((snapDoc) => {
+                            batch.update(snapDoc.ref, {
+                                userName: 'Deleted User',
+                                userAvatar: ''
+                            });
+                        });
+                        await batch.commit();
+                    }
+
+                    // 3. Delete Firebase Auth user permanently
+                    try {
+                        await admin.auth().deleteUser(uid);
+                    } catch (authErr) {
+                        console.warn(`Auth user ${uid} might already be deleted:`, authErr.message);
+                    }
+
+                    console.log(`✅ Permanently deleted account for UID: ${uid}`);
+                } catch (userErr) {
+                    console.error(`❌ Failed to permanently delete user ${uid}:`, userErr.message);
+                }
+            }
+        } catch (error) {
+            console.error('❌ Error in permanent account deletion cron:', error);
+        }
+    });
 }
 
 function getWeekStr() {

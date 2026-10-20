@@ -21,11 +21,11 @@ const { startFruitGreedyGameLoop, registerFruitGreedyGameHandlers } = require('.
 const { registerSuperSlotHandlers } = require('./superSlotGameServer');
 const { registerBingoHandlers } = require('./bingoGameServer');
 const { registerTicTacToeHandlers } = require('./ticTacToeServer');
-const { registerJakaroHandlers } = require('./jakaroGameServer');
+const { setupJakaroRoutes, registerJakaroHandlers } = require('./jakaroGameServer');
 
 const { runGameOrchestrator } = require('./gameOrchestrator');
 const { registerVoiceRoomHandlers, startHeartbeatSweep, activeRoomRAM, invalidateRoomRAM, invalidateAllRoomRAM } = require('./voiceRoomHandler');
-const { setupLudoRoutes } = require('./ludoHandler');
+const { setupLudoRoutes, registerLudoSocketHandlers } = require('./ludoHandler');
 const { setupCoinSellerRoutes } = require('./coinSellerHandler');
 const datingRouter = require('./datingHandler');
 let roomService = null;
@@ -39,7 +39,20 @@ try {
     console.error("Failed to initialize LiveKit RoomServiceClient:", e);
 }
 
-const { initBots, scheduleBotJoin, handleBotKickOrExit, releaseBotsFromRoom, checkAndEvacuateBots, handleBotLiftUp } = require('./botManager');
+const { 
+    initBots, 
+    scheduleBotJoin, 
+    handleBotKickOrExit, 
+    releaseBotsFromRoom, 
+    checkAndEvacuateBots, 
+    handleBotLiftUp,
+    evaluateRoomState,
+    handleUnreadyPlayerLifted,
+    handleBotEvicted,
+    isBot,
+    stopRoomTimers,
+    cleanUpRoomStallState
+} = require('./botManager');
 
 const SERVER_FRAMES = [
     { id: '1', name: "Apple", weeklyPrice: 500 },
@@ -274,7 +287,7 @@ app.post('/api/subadmin/verify-dating', async (req, res) => {
 });
 app.use('/api/dating', datingRouter);
 
-// --- SECURE DELETE ACCOUNT API ---
+// --- SECURE DELETE ACCOUNT API (7-Day Grace Period) ---
 app.post('/api/delete-account', async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -290,37 +303,56 @@ app.post('/api/delete-account', async (req, res) => {
     }
 
     try {
-        // 1. Soft Delete & Anonymize User Profile
+        const GRACE_PERIOD_DAYS = 7;
+        const now = Date.now();
+        const deletionScheduledAt = now + (GRACE_PERIOD_DAYS * 24 * 60 * 60 * 1000);
+
+        // Schedule deletion - do NOT delete Firebase Auth user or erase contact fields yet!
+        // This ensures the player cannot create a new account during the 7 days.
         await db.collection('userProfiles').doc(uid).update({
-            username: 'Deleted User',
-            photoURL: '',
-            isDeleted: true,
-            mobileNumber: admin.firestore.FieldValue.delete(),
-            gmailId: admin.firestore.FieldValue.delete(),
-            deviceId: admin.firestore.FieldValue.delete(),
-            lastKnownIp: admin.firestore.FieldValue.delete()
+            isPendingDeletion: true,
+            deletionRequestedAt: now,
+            deletionScheduledAt: deletionScheduledAt
         });
 
-        // 2. Anonymize Embedded Snaps
-        const snapsSnapshot = await db.collection('snaps').where('userId', '==', uid).get();
-        if (!snapsSnapshot.empty) {
-            const batch = db.batch();
-            snapsSnapshot.docs.forEach((doc) => {
-                batch.update(doc.ref, {
-                    userName: 'Deleted User',
-                    userAvatar: ''
-                });
-            });
-            await batch.commit();
-        }
-        
-        // 3. Delete Firebase Auth user (Locks them out forever)
-        await admin.auth().deleteUser(uid);
-        
-        res.json({ success: true, message: 'Account softly deleted and anonymized successfully' });
+        res.json({ 
+            success: true, 
+            message: `Account scheduled for permanent deletion in ${GRACE_PERIOD_DAYS} days.`,
+            deletionScheduledAt 
+        });
     } catch (error) {
         console.error('[Delete Account API] Error:', error.message);
-        res.status(500).json({ error: 'Failed to delete account' });
+        res.status(500).json({ error: 'Failed to schedule account deletion' });
+    }
+});
+
+// --- CANCEL ACCOUNT DELETION API (Restore Account) ---
+app.post('/api/cancel-delete-account', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: 'Unauthorized: Missing or invalid token' });
+    }
+
+    let uid;
+    try {
+        const decoded = await admin.auth().verifyIdToken(authHeader.split(' ')[1]);
+        uid = decoded.uid;
+    } catch (e) {
+        return res.status(401).json({ error: 'Unauthorized: Token verification failed' });
+    }
+
+    try {
+        await db.collection('userProfiles').doc(uid).update({
+            isPendingDeletion: false,
+            isDeleted: false,
+            deletionRequestedAt: admin.firestore.FieldValue.delete(),
+            deletionScheduledAt: admin.firestore.FieldValue.delete()
+        });
+
+        res.json({ success: true, message: 'Account deletion cancelled and restored successfully' });
+    } catch (error) {
+        console.error('[Cancel Delete Account API] Error:', error.message);
+        res.status(500).json({ error: 'Failed to restore account' });
     }
 });
 const server = http.createServer(app);
@@ -338,7 +370,8 @@ const io = new Server(server, {
   transports: ['websocket', 'polling']
 });
 
-setupLudoRoutes(app, db);
+setupLudoRoutes(app, db, io, admin);
+setupJakaroRoutes(app, db, io, admin);
 setupCoinSellerRoutes(app, db, admin);
 
 const { setupFamilyRoutes } = require('./familyHandler');
@@ -428,7 +461,12 @@ app.post('/api/livekit-token', async (req, res) => {
         let isAllowed = true;
         let initialMetadata = { seat: null, username: "User", photoURL: null };
 
-        const collectionName = roomName.startsWith('VR') ? 'voiceSessions' : 'gameSessions';
+        let collectionName = 'gameSessions';
+        if (roomName.startsWith('VR')) {
+            collectionName = 'voiceSessions';
+        } else if (roomName.startsWith('LD')) {
+            collectionName = 'ludoSessions';
+        }
         
         // ⚡ ULTRA-FAST TOKEN GENERATION: Try RAM first, skip userProfile read entirely!
         let roomData = null;
@@ -451,7 +489,7 @@ app.post('/api/livekit-token', async (req, res) => {
                     const hostId = roomData.hostUserId;
                     isAllowed = (hostId === uid || adminIds.includes(uid) || playerIds.includes(uid) || seatedIds.includes(uid) || visitedIds.includes(uid));
                 }
-            } else if (collectionName === 'gameSessions' && !roomData.password && roomData.status !== 'deleted') {
+            } else if ((collectionName === 'gameSessions' || collectionName === 'ludoSessions') && !roomData.password && roomData.status !== 'deleted') {
                 isAllowed = true;
             } else {
                 const playerIds = roomData.playerUserIds || [];
@@ -1525,9 +1563,21 @@ app.post('/api/security/report-emulator', async (req, res) => {
 const lobbyTimers = new Map();
 const socketUserMap = new Map();
 const onlinePlayers = new Map();
+const activeGameRoomPlayers = new Map(); // roomId -> Set of userIds
+const lastEnteredGameRoomTimes = new Map(); // `${roomId}_${userId}` -> timestamp
 
 const giftQueue = [];
 let isProcessingQueue = false;
+
+const activeRoomComboCounts = new Map(); // comboId -> { count: number, lastUpdated: number }
+setInterval(() => {
+    const now = Date.now();
+    for (const [cId, item] of activeRoomComboCounts.entries()) {
+        if (now - item.lastUpdated > 20000) {
+            activeRoomComboCounts.delete(cId);
+        }
+    }
+}, 10000);
 
 async function processGiftQueue(ioInstance) {
     if (isProcessingQueue || giftQueue.length === 0) return;
@@ -1782,16 +1832,20 @@ async function processSingleGiftTransaction(data, ioInstance) {
                 messageText = `🔔 ${senderName} gifted ${targetName} a "${giftName}". ${targetName} gained +${auraIncrease} Aura and +${coinsReceived} Coins.`;
             }
 
-            const subcollName = collectionName === 'families' ? 'messages' : 'chatMessages';
-            const chatRef = db.collection(collectionName).doc(roomId).collection(subcollName).doc();
-            t.set(chatRef, { 
-                gameSessionId: roomId, 
-                senderUserId: 'system', 
-                messageText: messageText, 
-                sentAt: admin.firestore.FieldValue.serverTimestamp(),
-                createdAt: admin.firestore.FieldValue.serverTimestamp() // Family chat uses createdAt
-            });
-            emittedChatId = chatRef.id;
+            if (collectionName !== 'gameSessions') {
+                const subcollName = collectionName === 'families' ? 'messages' : 'chatMessages';
+                const chatRef = db.collection(collectionName).doc(roomId).collection(subcollName).doc();
+                t.set(chatRef, { 
+                    gameSessionId: roomId, 
+                    senderUserId: 'system', 
+                    messageText: messageText, 
+                    sentAt: admin.firestore.FieldValue.serverTimestamp(),
+                    createdAt: admin.firestore.FieldValue.serverTimestamp() // Family chat uses createdAt
+                });
+                emittedChatId = chatRef.id;
+            } else {
+                emittedChatId = `gift_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+            }
             emittedMessageText = messageText;
 
             if (collectionName === 'families' && senderMemberDoc && senderMemberDoc.exists) {
@@ -1978,6 +2032,14 @@ async function processSingleGiftTransaction(data, ioInstance) {
     if (emittedChatId) {
         // Transaction succeeded — broadcast the confirmed gift to the room
         const { _socketId, ...broadcastData } = data;
+
+        if (data.comboId && !data.isPackageGift) {
+            const prevCombo = activeRoomComboCounts.get(data.comboId);
+            const currentComboCount = (prevCombo?.count || 0) + 1;
+            activeRoomComboCounts.set(data.comboId, { count: currentComboCount, lastUpdated: Date.now() });
+            broadcastData.comboCount = currentComboCount;
+        }
+
         ioInstance.to(roomId).emit("receive_gift", broadcastData);
 
         if (roomService) {
@@ -2038,7 +2100,6 @@ async function processToggleReady(roomCode, userId, isReady, io, db, admin) {
 
             const currentPlayersMap = sessionData.players || {};
             const readyPlayers = sessionData.readyPlayers || [];
-            const seatedPlayerIds = sessionData.seatedPlayerUserIds || [];
 
             const seatIndex = Object.keys(currentPlayersMap).find((key) => currentPlayersMap[key]?.id === userId);
             if (seatIndex === undefined) return;
@@ -2047,19 +2108,33 @@ async function processToggleReady(roomCode, userId, isReady, io, db, admin) {
                 ? [...new Set([...readyPlayers, userId])]
                 : readyPlayers.filter((id) => id !== userId);
 
-            const isRoomFull = seatedPlayerIds.length === sessionData.maxPlayers;
-            const isEveryoneReady = newReadyList.length === sessionData.maxPlayers;
+            // Determine actual seated players from the physical players map
+            const actualSeatedIds = Object.keys(currentPlayersMap)
+                .map((key) => currentPlayersMap[key]?.id)
+                .filter(Boolean);
+
+            const maxPlayers = sessionData.maxPlayers || 6;
+            const participants = actualSeatedIds.slice(0, maxPlayers);
+            const isRoomFull = actualSeatedIds.length >= maxPlayers;
+            const isEveryoneReady = isRoomFull && participants.every((id) => newReadyList.includes(id));
 
             if (isRoomFull && isEveryoneReady) {
                 clearLobbyTimer(roomCode);
+                cleanUpRoomStallState(roomCode);
 
                 const newGameNumber = (sessionData.currentGameNumber || 0) + 1;
                 const newGameDocRef = gameSessionRef.collection("games").doc(String(newGameNumber));
+
+                const existingPlayerUserIds = sessionData.playerUserIds || [];
+                const allRoomUsers = [...new Set([...existingPlayerUserIds, ...participants])];
 
                 const sessionUpdateData = {
                     status: "playing",
                     currentGameNumber: newGameNumber,
                     readyPlayers: [], 
+                    seatedPlayerUserIds: participants,
+                    playerUserIds: allRoomUsers,
+                    emptySeats: 0,
                     isServerRallyActive: false,
                     rallyStartedAt: admin.firestore.FieldValue.delete()
                 };
@@ -2076,7 +2151,7 @@ async function processToggleReady(roomCode, userId, isReady, io, db, admin) {
                 const newGameData = {
                     gameNumber: newGameNumber,
                     status: "starting", 
-                    participants: seatedPlayerIds,
+                    participants: participants,
                     eliminatedPlayerIds: [],
                     categoryVotes: {},
                     gameData: null,
@@ -2096,6 +2171,7 @@ async function processToggleReady(roomCode, userId, isReady, io, db, admin) {
                 transaction.update(gameSessionRef, {
                     [`players.${seatIndex}.ready`]: isReady,
                     readyPlayers: newReadyList,
+                    seatedPlayerUserIds: participants
                 });
             }
         });
@@ -2197,8 +2273,10 @@ io.on("connection", (socket) => {
   });
 
   socket.on("join_room", async (data) => {
-    const roomCode = typeof data === 'object' ? data.roomCode : data;
+    const roomCode = typeof data === 'object' ? (data.roomCode || data.roomId) : data;
+    if (!roomCode) return;
     let userId = typeof data === 'object' ? data.userId : null;
+    const passedUsername = typeof data === 'object' ? data.username : null;
     
     // 🛑 STRICT SECURITY: If socket is authenticated via Firebase ID token, strictly enforce their real UID
     if (socket.user && socket.user.uid) {
@@ -2216,18 +2294,68 @@ io.on("connection", (socket) => {
             lastActive: admin.firestore.FieldValue.serverTimestamp()
         }).catch(() => {});
         
-        try {
-            const sessionRef = db.collection("gameSessions").doc(roomCode);
-            await db.runTransaction(async (t) => {
-                const doc = await t.get(sessionRef);
-                if (!doc.exists) return;
-                const players = doc.data().players || {};
-                const seatIndex = Object.keys(players).find(k => players[k]?.id === userId);
-                if (seatIndex && players[seatIndex].offline) {
-                    t.update(sessionRef, { [`players.${seatIndex}.offline`]: admin.firestore.FieldValue.delete() });
-                }
-            });
-        } catch (e) {}
+        if (!roomCode.startsWith('VR')) {
+            if (!activeGameRoomPlayers.has(roomCode)) {
+                activeGameRoomPlayers.set(roomCode, new Set());
+            }
+            const roomUsers = activeGameRoomPlayers.get(roomCode);
+            const userKey = `${roomCode}_${userId}`;
+            const lastTime = lastEnteredGameRoomTimes.get(userKey) || 0;
+            const now = Date.now();
+
+            if (!socket.announcedRooms) socket.announcedRooms = new Set();
+            const isFreshSocket = !socket.announcedRooms.has(roomCode);
+            const shouldAnnounce = isFreshSocket && (!roomUsers.has(userId) || (now - lastTime > 3000));
+
+            if (shouldAnnounce) {
+                socket.announcedRooms.add(roomCode);
+                roomUsers.add(userId);
+                lastEnteredGameRoomTimes.set(userKey, now);
+
+                (async () => {
+                    try {
+                        let displayName = passedUsername;
+                        if (!displayName) {
+                            const uDoc = await db.collection("userProfiles").doc(userId).get();
+                            if (uDoc.exists) displayName = uDoc.data()?.username;
+                        }
+                        displayName = displayName || "A player";
+
+                        const msgPayload = {
+                            id: `join_${roomCode}_${userId}_${Date.now()}`,
+                            roomId: roomCode,
+                            senderUserId: 'system',
+                            messageText: `🔔 ${displayName} has entered the room.`,
+                            sentAt: Date.now(),
+                            isSystem: true
+                        };
+
+                        io.to(roomCode).emit("receive_message", msgPayload);
+                        socket.emit("receive_message", msgPayload);
+                    } catch (e) {
+                        console.error("Error broadcasting join message:", e);
+                    }
+                })();
+            }
+
+            try {
+                const sessionRef = db.collection("gameSessions").doc(roomCode);
+                await db.runTransaction(async (t) => {
+                    const doc = await t.get(sessionRef);
+                    if (!doc.exists) return;
+                    const d = doc.data();
+                    const players = d.players || {};
+                    const seatIndex = Object.keys(players).find(k => players[k]?.id === userId);
+                    const updates = {
+                        playerUserIds: admin.firestore.FieldValue.arrayUnion(userId)
+                    };
+                    if (seatIndex && players[seatIndex].offline) {
+                        updates[`players.${seatIndex}.offline`] = admin.firestore.FieldValue.delete();
+                    }
+                    t.update(sessionRef, updates);
+                });
+            } catch (e) {}
+        }
     }
   });
 
@@ -2252,8 +2380,20 @@ io.on("connection", (socket) => {
         const { userId, roomId } = userInfo;
         socketUserMap.delete(socket.id);
         
-        if (roomId.startsWith('VR')) {
-            return;
+        if (roomId && !roomId.startsWith('VR')) {
+            const roomUsers = activeGameRoomPlayers.get(roomId);
+            if (roomUsers) {
+                io.in(roomId).fetchSockets().then(sockets => {
+                    const hasOther = sockets.some(s => s.id !== socket.id && (s.userId === userId || socketUserMap.get(s.id)?.userId === userId));
+                    if (!hasOther) {
+                        roomUsers.delete(userId);
+                        lastEnteredGameRoomTimes.delete(`${roomId}_${userId}`);
+                    }
+                }).catch(() => {
+                    roomUsers.delete(userId);
+                    lastEnteredGameRoomTimes.delete(`${roomId}_${userId}`);
+                });
+            }
         }
 
         try {
@@ -2270,9 +2410,9 @@ io.on("connection", (socket) => {
                         t.update(sessionRef, { [`players.${seatIndex}.offline`]: true });
                     }
                 } else if (d.status === 'pending') {
-                    const userWasSeated = (d.seatedPlayerUserIds || []).includes(userId);
                     const players = d.players || {};
-                    const seatIndex = Object.keys(players).find(k => players[k]?.id === userId);
+                    const foundSeat = Object.keys(players).find(k => players[k]?.id === userId);
+                    const userWasSeated = (d.seatedPlayerUserIds || []).includes(userId) || foundSeat !== undefined;
                     const updates = {
                         playerUserIds: admin.firestore.FieldValue.arrayRemove(userId),
                         seatedPlayerUserIds: admin.firestore.FieldValue.arrayRemove(userId),
@@ -2280,11 +2420,16 @@ io.on("connection", (socket) => {
                     };
                     if (userWasSeated) {
                         updates.emptySeats = admin.firestore.FieldValue.increment(1);
-                        if (seatIndex !== undefined && seatIndex !== null) {
-                            updates[`players.${seatIndex}`] = admin.firestore.FieldValue.delete();
-                        }
+                        Object.keys(players).forEach(k => {
+                            if (players[k]?.id === userId) {
+                                updates[`players.${k}`] = admin.firestore.FieldValue.delete();
+                            }
+                        });
                     }
                     t.update(sessionRef, updates);
+                    if (foundSeat !== undefined) {
+                        io.to(roomId).emit("room_update_received", { type: 'EXIT', seatIndex: parseInt(foundSeat), userId });
+                    }
                 }
             });
 
@@ -2316,48 +2461,68 @@ io.on("connection", (socket) => {
           lobbyTimers.delete(roomId); 
           try {
               const gameSessionRef = db.collection("gameSessions").doc(roomId);
-              await db.runTransaction(async (transaction) => {
-                  const sessionDoc = await transaction.get(gameSessionRef);
-                  if (!sessionDoc.exists) return;
-                  const sessionData = sessionDoc.data();
-                  
-                  if (sessionData.status !== "pending") return;
-                  const seatedPlayerIds = sessionData.seatedPlayerUserIds || [];
-                  if (seatedPlayerIds.length !== sessionData.maxPlayers) return;
+              const sessionDoc = await gameSessionRef.get();
+              if (!sessionDoc.exists) return;
+              const sessionData = sessionDoc.data();
+              
+              if (sessionData.status !== "pending") return;
+              const seatedPlayerIds = sessionData.seatedPlayerUserIds || [];
+              if (seatedPlayerIds.length !== sessionData.maxPlayers) return;
 
-                  const playersMap = sessionData.players || {};
-                  const updates = {};
-                  const kickedPlayerIds = [];
+              const playersMap = sessionData.players || {};
+              const unreadyBotIds = [];
+              const kickedPlayerIds = [];
 
-                  Object.keys(playersMap).forEach(seatIndex => {
-                      const player = playersMap[seatIndex];
-                      if (player && player.ready === false) {
-                          updates[`players.${seatIndex}`] = admin.firestore.FieldValue.delete();
-                          kickedPlayerIds.push(player.id);
-                          io.to(roomId).emit("room_update_received", { type: 'LIFT_UP', seatIndex: parseInt(seatIndex), userId: player.id });
+              Object.keys(playersMap).forEach(seatIndex => {
+                  const player = playersMap[seatIndex];
+                  if (player && player.ready === false) {
+                      if (isBot(player.id)) {
+                          unreadyBotIds.push(player.id);
+                      } else {
+                          kickedPlayerIds.push({ id: player.id, seatIndex: parseInt(seatIndex) });
                       }
-                  });
-
-                  if (kickedPlayerIds.length > 0) {
-                      updates.seatedPlayerUserIds = admin.firestore.FieldValue.arrayRemove(...kickedPlayerIds);
-                      updates.readyPlayers = admin.firestore.FieldValue.arrayRemove(...kickedPlayerIds);
-                      updates.emptySeats = admin.firestore.FieldValue.increment(kickedPlayerIds.length);
-                      
-                      transaction.update(gameSessionRef, updates);
-                      
-                      const chatRef = gameSessionRef.collection('chatMessages').doc();
-                      transaction.set(chatRef, {
-                          gameSessionId: roomId,
-                          senderUserId: 'system',
-                          messageText: `🔔 Time's up! Unready players were moved to spectate.`,
-                          sentAt: admin.firestore.FieldValue.serverTimestamp()
-                      });
                   }
               });
-              
-              // Trigger bot evacuation if all real players were moved to spectate
-              checkAndEvacuateBots(roomId, io, db, admin);
-          } catch (error) { }
+
+              // 1. If any real human was unready after 15s timeout, lift them up!
+              if (kickedPlayerIds.length > 0) {
+                  await db.runTransaction(async (transaction) => {
+                      const freshDoc = await transaction.get(gameSessionRef);
+                      if (!freshDoc.exists || freshDoc.data().status !== "pending") return;
+
+                      const updates = {};
+                      const humanIds = kickedPlayerIds.map(p => p.id);
+                      updates.seatedPlayerUserIds = admin.firestore.FieldValue.arrayRemove(...humanIds);
+                      updates.readyPlayers = admin.firestore.FieldValue.arrayRemove(...humanIds);
+                      updates.playerUserIds = admin.firestore.FieldValue.arrayUnion(...humanIds);
+                      updates.emptySeats = admin.firestore.FieldValue.increment(humanIds.length);
+
+                      kickedPlayerIds.forEach(p => {
+                          updates[`players.${p.seatIndex}`] = admin.firestore.FieldValue.delete();
+                          io.to(roomId).emit("room_update_received", { type: 'LIFT_UP', seatIndex: p.seatIndex, userId: p.id });
+                      });
+
+                      io.to(roomId).emit("receive_message", {
+                          id: Date.now().toString() + Math.random().toString(36).substring(2, 7),
+                          roomId,
+                          senderUserId: 'system',
+                          messageText: `🔔 You haven't got ready in a long time and are lifted up by the system.`,
+                          sentAt: Date.now(),
+                          isSystem: true
+                      });
+
+                      transaction.update(gameSessionRef, updates);
+                  });
+
+                  checkAndEvacuateBots(roomId, io, db, admin);
+                  handleUnreadyPlayerLifted(roomId, io, db, admin, processToggleReady);
+                  return;
+              }
+
+              // Note: Bots are managed by the stall coordinator and will rotate every 20-30s until main room timer expires
+          } catch (error) { 
+              console.error("Error in start_lobby_timer:", error);
+          }
       }, 15000); 
       lobbyTimers.set(roomId, timerId);
   });
@@ -2399,8 +2564,14 @@ io.on("connection", (socket) => {
               t.update(userRef, { coins: admin.firestore.FieldValue.increment(-50) });
               t.update(sessionRef, { isServerRallyActive: true, rallyStartedAt: admin.firestore.FieldValue.serverTimestamp() });
 
-              const chatRef = sessionRef.collection('chatMessages').doc();
-              t.set(chatRef, { gameSessionId: roomId, senderUserId: 'system', messageText: `🔔 ${userData.username} activated Server Rally! Searching for players...`, sentAt: admin.firestore.FieldValue.serverTimestamp() });
+              io.to(roomId).emit("receive_message", {
+                  id: Date.now().toString() + Math.random().toString(36).substring(2, 7),
+                  roomId,
+                  senderUserId: 'system',
+                  messageText: `🔔 ${userData.username} activated Server Rally! Searching for players...`,
+                  sentAt: Date.now(),
+                  isSystem: true
+              });
 
               return { success: true };
           });
@@ -2414,8 +2585,14 @@ io.on("connection", (socket) => {
                           const doc = await t.get(sessionRef);
                           if (doc.exists && doc.data().isServerRallyActive && doc.data().status === 'pending') {
                               t.update(sessionRef, { isServerRallyActive: false });
-                              const chatRef = sessionRef.collection('chatMessages').doc();
-                              t.set(chatRef, { gameSessionId: roomId, senderUserId: 'system', messageText: `🔔 Server Rally has expired.`, sentAt: admin.firestore.FieldValue.serverTimestamp() });
+                              io.to(roomId).emit("receive_message", {
+                                  id: Date.now().toString() + Math.random().toString(36).substring(2, 7),
+                                  roomId,
+                                  senderUserId: 'system',
+                                  messageText: `🔔 Server Rally has expired.`,
+                                  sentAt: Date.now(),
+                                  isSystem: true
+                              });
                           }
                       });
                   } catch (e) { }
@@ -2460,6 +2637,33 @@ io.on("connection", (socket) => {
               if (!normalSnapshot.empty) bestRoomDoc = normalSnapshot.docs.find(doc => !doc.data().password);
           }
 
+          // If no rooms with emptySeats > 0, find a room that has seated BOTS that can be replaced!
+          if (!bestRoomDoc) {
+              const fullSnapshot = await sessionsRef
+                  .where('status', '==', 'pending')
+                  .where('gameMode', '==', gameMode)
+                  .limit(20)
+                  .get();
+
+              if (!fullSnapshot.empty) {
+                  const candidateRooms = fullSnapshot.docs.filter(doc => {
+                      const d = doc.data();
+                      if (d.password) return false;
+                      const seated = d.seatedPlayerUserIds || [];
+                      return seated.some(id => isBot(id));
+                  });
+
+                  if (candidateRooms.length > 0) {
+                      candidateRooms.sort((a, b) => {
+                          const aReal = (a.data().seatedPlayerUserIds || []).filter(id => !isBot(id)).length;
+                          const bReal = (b.data().seatedPlayerUserIds || []).filter(id => !isBot(id)).length;
+                          return bReal - aReal;
+                      });
+                      bestRoomDoc = candidateRooms[0];
+                  }
+              }
+          }
+
           if (bestRoomDoc) {
               const roomId = bestRoomDoc.id;
               const playerInfo = { id: userId, username, photoURL, ready: false };
@@ -2477,19 +2681,58 @@ io.on("connection", (socket) => {
                   }
                   
                   let targetSeat = null;
+                  let botToEvictId = null;
+
                   for (let i = 0; i < d.maxPlayers; i++) {
                       if (!currentPlayers[i]) { targetSeat = i; break; }
                   }
 
+                  // If no empty seat, find a seat occupied by a bot to evict
+                  if (targetSeat === null) {
+                      for (let i = d.maxPlayers - 1; i >= 0; i--) {
+                          const p = currentPlayers[i];
+                          if (p && p.id && isBot(p.id)) {
+                              targetSeat = i;
+                              botToEvictId = p.id;
+                              if (!p.ready) break; // Prefer unready stall bot!
+                          }
+                      }
+                  }
+
                   if (targetSeat === null) return { success: false }; 
 
-                  t.update(sessionsRef.doc(roomId), {
+                  let newSeated = [...(d.seatedPlayerUserIds || [])];
+                  let newPlayersList = [...(d.playerUserIds || [])];
+
+                  if (botToEvictId) {
+                      newSeated = newSeated.filter(id => id !== botToEvictId);
+                      newPlayersList = newPlayersList.filter(id => id !== botToEvictId);
+                  }
+                  if (!newSeated.includes(userId)) newSeated.push(userId);
+                  newSeated = [...new Set(newSeated)].slice(0, d.maxPlayers || 6);
+                  if (!newPlayersList.includes(userId)) newPlayersList.push(userId);
+
+                  const updatePayload = {
                       [`players.${targetSeat}`]: playerInfo,
-                      seatedPlayerUserIds: admin.firestore.FieldValue.arrayUnion(userId),
-                      playerUserIds: admin.firestore.FieldValue.arrayUnion(userId),
-                      emptySeats: admin.firestore.FieldValue.increment(-1)
+                      seatedPlayerUserIds: newSeated,
+                      playerUserIds: newPlayersList,
+                  };
+
+                  if (botToEvictId) {
+                      updatePayload.readyPlayers = admin.firestore.FieldValue.arrayRemove(botToEvictId);
+                  } else {
+                      updatePayload.emptySeats = admin.firestore.FieldValue.increment(-1);
+                  }
+
+                  // Clear any previous ghost seat that had this user's ID
+                  Object.keys(currentPlayers).forEach(k => {
+                      if (currentPlayers[k]?.id === userId && parseInt(k) !== targetSeat) {
+                          updatePayload[`players.${k}`] = admin.firestore.FieldValue.delete();
+                      }
                   });
-                  return { success: true, seatIndex: targetSeat };
+
+                  t.update(sessionsRef.doc(roomId), updatePayload);
+                  return { success: true, seatIndex: targetSeat, evictedBotId: botToEvictId };
               });
 
               if (result.success) {
@@ -2503,8 +2746,12 @@ io.on("connection", (socket) => {
                           await roomService.updateParticipant(roomId, userId, existingMeta, { canPublish: true, canSubscribe: true, canPublishData: true });
                       } catch (e) { console.error("LiveKit un-mute failed:", e); }
                   }
+                  if (result.evictedBotId) {
+                      handleBotEvicted(result.evictedBotId, roomId);
+                      io.to(roomId).emit("room_update_received", { type: 'EXIT', seatIndex: result.seatIndex, userId: result.evictedBotId });
+                  }
                   io.to(roomId).emit("room_update_received", { type: 'TAKE_SEAT', seatIndex: result.seatIndex, player: playerInfo, userId });
-                  scheduleBotJoin(roomId, io, db, admin, processToggleReady); 
+                  evaluateRoomState(roomId, io, db, admin, processToggleReady); 
                   if (callback) callback({ success: true, roomId: roomId });
                   return;
               }
@@ -2520,6 +2767,7 @@ io.on("connection", (socket) => {
           });
 
           scheduleBotJoin(newRoomId, io, db, admin, processToggleReady);
+          evaluateRoomState(newRoomId, io, db, admin, processToggleReady);
 
           if (callback) callback({ success: true, roomId: newRoomId });
       } catch (error) {
@@ -2553,37 +2801,91 @@ io.on("connection", (socket) => {
               }
               
               let targetSeat = seatIndex;
-              if (targetSeat === null || targetSeat === undefined) {
+              let botToEvictId = null;
+
+              if (targetSeat !== null && targetSeat !== undefined) {
+                  const occupant = currentPlayers[targetSeat];
+                  if (occupant) {
+                      if (occupant.id && isBot(occupant.id)) {
+                          botToEvictId = occupant.id;
+                      } else {
+                          return { success: false, error: 'Seat taken' };
+                      }
+                  }
+              } else {
                   for (let i = 0; i < d.maxPlayers; i++) {
                       if (!currentPlayers[i]) { targetSeat = i; break; }
+                  }
+
+                  if (targetSeat === null || targetSeat === undefined) {
+                      for (let i = d.maxPlayers - 1; i >= 0; i--) {
+                          const p = currentPlayers[i];
+                          if (p && p.id && isBot(p.id)) {
+                              targetSeat = i;
+                              botToEvictId = p.id;
+                              if (!p.ready) break;
+                          }
+                      }
                   }
               }
 
               if (targetSeat === null || targetSeat === undefined) return { success: false, error: 'Room full' };
-              if (currentPlayers[targetSeat]) return { success: false, error: 'Seat taken' };
-              
-              t.update(sessionRef, {
+
+              let newSeated = [...(d.seatedPlayerUserIds || [])];
+              let newPlayersList = [...(d.playerUserIds || [])];
+
+              if (botToEvictId) {
+                  newSeated = newSeated.filter(id => id !== botToEvictId);
+                  newPlayersList = newPlayersList.filter(id => id !== botToEvictId);
+              }
+              if (!newSeated.includes(userId)) newSeated.push(userId);
+              newSeated = [...new Set(newSeated)].slice(0, d.maxPlayers || 6);
+              if (!newPlayersList.includes(userId)) newPlayersList.push(userId);
+
+              const updatePayload = {
                   [`players.${targetSeat}`]: player,
-                  seatedPlayerUserIds: admin.firestore.FieldValue.arrayUnion(userId),
-                  playerUserIds: admin.firestore.FieldValue.arrayUnion(userId), 
-                  emptySeats: admin.firestore.FieldValue.increment(-1)
+                  seatedPlayerUserIds: newSeated,
+                  playerUserIds: newPlayersList,
+              };
+
+              if (botToEvictId) {
+                  updatePayload.readyPlayers = admin.firestore.FieldValue.arrayRemove(botToEvictId);
+              } else {
+                  updatePayload.emptySeats = admin.firestore.FieldValue.increment(-1);
+              }
+
+              Object.keys(currentPlayers).forEach(k => {
+                  if (currentPlayers[k]?.id === userId && parseInt(k) !== targetSeat) {
+                      updatePayload[`players.${k}`] = admin.firestore.FieldValue.delete();
+                  }
               });
 
-              io.to(roomId).emit("room_update_received", { type: 'TAKE_SEAT', seatIndex: targetSeat, player, userId });
+              t.update(sessionRef, updatePayload);
+
+              return { success: true, seatIndex: targetSeat, evictedBotId: botToEvictId };
+          });
+
+          if (result && result.success) {
+              if (result.evictedBotId) {
+                  handleBotEvicted(result.evictedBotId, roomId);
+                  io.to(roomId).emit("room_update_received", { type: 'EXIT', seatIndex: result.seatIndex, userId: result.evictedBotId });
+              }
+
+              io.to(roomId).emit("room_update_received", { type: 'TAKE_SEAT', seatIndex: result.seatIndex, player, userId });
 
               scheduleBotJoin(roomId, io, db, admin, processToggleReady);
+              evaluateRoomState(roomId, io, db, admin, processToggleReady);
 
-              return { success: true, seatIndex: targetSeat };
-          });
-          if (result && result.success && roomService) {
-              try {
-                  let existingMeta = "";
+              if (roomService) {
                   try {
-                      const p = await roomService.getParticipant(roomId, userId);
-                      if (p) existingMeta = p.metadata;
-                  } catch (e) {}
-                  await roomService.updateParticipant(roomId, userId, existingMeta, { canPublish: true, canSubscribe: true, canPublishData: true });
-              } catch (e) { console.error("LiveKit un-mute failed:", e); }
+                      let existingMeta = "";
+                      try {
+                          const p = await roomService.getParticipant(roomId, userId);
+                          if (p) existingMeta = p.metadata;
+                      } catch (e) {}
+                      await roomService.updateParticipant(roomId, userId, existingMeta, { canPublish: true, canSubscribe: true, canPublishData: true });
+                  } catch (e) { console.error("LiveKit un-mute failed:", e); }
+              }
           }
           if (callback) callback(result);
       } catch (err) { if (callback) callback({ success: false }); }
@@ -2616,6 +2918,8 @@ io.on("connection", (socket) => {
                   updates.emptySeats = admin.firestore.FieldValue.increment(1);
               }
               t.update(sessionRef, updates);
+              activeGameRoomPlayers.get(roomId)?.delete(userId);
+              lastEnteredGameRoomTimes.delete(`${roomId}_${userId}`);
               io.to(roomId).emit("room_update_received", { type: 'KICK', seatIndex, userId });
           });
 
@@ -2631,6 +2935,7 @@ io.on("connection", (socket) => {
           }
           handleBotKickOrExit(userId, roomId, io, db, admin, processToggleReady);
           checkAndEvacuateBots(roomId, io, db, admin);
+          evaluateRoomState(roomId, io, db, admin, processToggleReady);
 
       } catch (err) { }
   });
@@ -2676,6 +2981,7 @@ io.on("connection", (socket) => {
           }
           checkAndEvacuateBots(roomId, io, db, admin);
           await handleBotLiftUp(userId, roomId, io, db, admin, processToggleReady);
+          evaluateRoomState(roomId, io, db, admin, processToggleReady);
       } catch (err) { }
   });
 
@@ -2717,6 +3023,7 @@ io.on("connection", (socket) => {
               } catch (e) {}
           }
           checkAndEvacuateBots(roomId, io, db, admin);
+          evaluateRoomState(roomId, io, db, admin, processToggleReady);
           if (callback) callback({ success: true });
       } catch (err) { if (callback) callback({ success: false }); }
   });
@@ -2749,30 +3056,69 @@ io.on("connection", (socket) => {
           return;
       }
 
-      io.to(roomId).emit("room_update_received", { type: 'EXIT', seatIndex, userId });
-
       try {
           const sessionRef = db.collection("gameSessions").doc(roomId);
+          let actualSeatIndex = seatIndex;
+
           await db.runTransaction(async (t) => {
               const doc = await t.get(sessionRef);
               if (!doc.exists) return;
               const d = doc.data();
-              const userWasSeated = (d.seatedPlayerUserIds || []).includes(userId);
+              const currentPlayers = d.players || {};
+
+              const foundSeat = Object.keys(currentPlayers).find(k => currentPlayers[k]?.id === userId);
+              if (foundSeat !== undefined) {
+                  actualSeatIndex = parseInt(foundSeat);
+              }
+
               const updates = {
                   playerUserIds: admin.firestore.FieldValue.arrayRemove(userId),
                   seatedPlayerUserIds: admin.firestore.FieldValue.arrayRemove(userId),
                   readyPlayers: admin.firestore.FieldValue.arrayRemove(userId)
               };
+
+              const userWasSeated = (d.seatedPlayerUserIds || []).includes(userId) || (actualSeatIndex !== null && actualSeatIndex !== undefined);
+
               if (userWasSeated) {
                   updates.emptySeats = admin.firestore.FieldValue.increment(1);
-                  if (d.status === 'playing' && seatIndex !== null) {
-                      updates[`players.${seatIndex}.quit`] = true;
-                  } else if (seatIndex !== null) {
-                      updates[`players.${seatIndex}`] = admin.firestore.FieldValue.delete();
+                  if (d.status === 'playing' && actualSeatIndex !== null && actualSeatIndex !== undefined) {
+                      updates[`players.${actualSeatIndex}.quit`] = true;
+                  } else {
+                      Object.keys(currentPlayers).forEach(k => {
+                          if (currentPlayers[k]?.id === userId) {
+                              updates[`players.${k}`] = admin.firestore.FieldValue.delete();
+                          }
+                      });
                   }
               }
               t.update(sessionRef, updates);
           });
+
+          const broadcastSeat = actualSeatIndex !== null && actualSeatIndex !== undefined ? actualSeatIndex : seatIndex;
+          io.to(roomId).emit("room_update_received", { type: 'EXIT', seatIndex: broadcastSeat, userId, isPlaying });
+
+          if (isPlaying) {
+              try {
+                  const sDoc = await sessionRef.get();
+                  const cNum = sDoc.data()?.currentGameNumber;
+                  if (cNum) {
+                      const gameRef = sessionRef.collection("games").doc(String(cNum));
+                      const gameDoc = await gameRef.get();
+                      if (gameDoc.exists) {
+                          const gData = gameDoc.data();
+                          const currentSpeaker = (gData.turnOrder || [])[gData.currentPlayerIndex || 0];
+                          if (currentSpeaker === userId && (gData.status === 'describing' || gData.status === 'pk_describing')) {
+                              await gameRef.update({
+                                  skipTurnOf: userId,
+                                  skipTimestamp: admin.firestore.FieldValue.serverTimestamp()
+                              });
+                          }
+                      }
+                  }
+              } catch (e) {
+                  console.error("Error auto-skipping quitting speaker:", e);
+              }
+          }
 
           if (isPlaying && !isInCooldown && seatIndex !== null && !isEliminated) {
               const userProfileRef = db.collection("userProfiles").doc(userId);
@@ -2785,14 +3131,20 @@ io.on("connection", (socket) => {
               });
           }
 
-          await db.collection("gameSessions").doc(roomId).collection("chatMessages").add({
-              gameSessionId: roomId,
+          activeGameRoomPlayers.get(roomId)?.delete(userId);
+          lastEnteredGameRoomTimes.delete(`${roomId}_${userId}`);
+
+          io.to(roomId).emit("receive_message", {
+              id: Date.now().toString() + Math.random().toString(36).substring(2, 7),
+              roomId,
               senderUserId: 'system',
-              messageText: `🔔 ${username} has left the room.`,
-              sentAt: admin.firestore.FieldValue.serverTimestamp(),
+              messageText: `🔔 ${username || 'A player'} has left the room.`,
+              sentAt: Date.now(),
+              isSystem: true
           });
 
           checkAndEvacuateBots(roomId, io, db, admin);
+          evaluateRoomState(roomId, io, db, admin, processToggleReady);
 
       } catch (err) { }
   });
@@ -2804,6 +3156,7 @@ io.on("connection", (socket) => {
         return;
     }
     await processToggleReady(roomCode, userId, isReady, io, db, admin);
+    evaluateRoomState(roomCode, io, db, admin, processToggleReady);
   });
 
   socket.on("room_update", (data) => { if ((socket.user || socketUserMap.has(socket.id)) && data?.roomId && socket.rooms.has(data.roomId)) socket.to(data.roomId).emit("room_update_received", data); });
@@ -2858,6 +3211,7 @@ io.on("connection", (socket) => {
   registerBingoHandlers(io, socket, db, admin);
   registerTicTacToeHandlers(io, socket, db, admin);
   registerJakaroHandlers(io, socket, db, admin);
+  registerLudoSocketHandlers(io, socket, db, admin);
 
 });
 
@@ -3183,17 +3537,19 @@ db.collectionGroup('games').onSnapshot((snapshot) => {
                 
                 // 1. Instantly release bots (marks them as 'quit: true' so avatars stay)
                 releaseBotsFromRoom(sessionId, io, db, admin);
+                stopRoomTimers(sessionId);
                 
                 // 2. Orchestrator waits 15s, then automatically clears the 'quit' slots
-                runGameOrchestrator(before, after, gameRef, sessionId, gameId, db).then(() => {
+                runGameOrchestrator(before, after, gameRef, sessionId, gameId, db, io).then(() => {
                     // 3. After slots are fully cleared, schedule new bots to join
                     scheduleBotJoin(sessionId, io, db, admin, processToggleReady);
+                    evaluateRoomState(sessionId, io, db, admin, processToggleReady);
                 }).catch(err => {
                     console.error(`Orchestrator error in session ${sessionId}:`, err);
                 });
                 
             } else {
-                runGameOrchestrator(before, after, gameRef, sessionId, gameId, db).catch(err => {
+                runGameOrchestrator(before, after, gameRef, sessionId, gameId, db, io).catch(err => {
                     console.error(`Orchestrator error in session ${sessionId}:`, err);
                 });
             }

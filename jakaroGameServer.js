@@ -1,135 +1,431 @@
-const activeJakaroGames = new Map();
-const jakaroBotTimers = new Map();
+const admin = require("firebase-admin");
 
-// Random bot generator
-function generateRandomBot(seatIndex) {
-    const randomNames = ['Oliver', 'Emma', 'Liam', 'Olivia', 'Noah', 'Ava', 'William', 'Sophia', 'James', 'Isabella', 'Rusta', 'izzat', 'crose'];
-    const name = randomNames[Math.floor(Math.random() * randomNames.length)];
-    const avatarId = Math.floor(Math.random() * 70) + 1; // 1 to 70 pravatar
-    return {
-        id: `bot_${Math.random().toString(36).substring(2, 9)}`,
-        username: `${name}_bot`,
-        photoURL: `https://i.pravatar.cc/150?u=${avatarId}`,
-        isBot: true,
-        seatIndex
-    };
+// --- IN-MEMORY BOT POOL FOR JAKARO ---
+const jakaroBotProfiles = new Map();
+const jakaroAvailableBots = new Set();
+const jakaroRoomBotTimers = new Map(); // roomId => { initialTimer: Timeout, intervalTimer: Timeout }
+
+// --- INITIALIZE BOT PROFILES FROM FIRESTORE ---
+function initJakaroBots(db) {
+    try {
+        db.collection('userProfiles').where('isBot', '==', true).get().then(snapshot => {
+            snapshot.forEach(doc => {
+                const data = doc.data();
+                jakaroBotProfiles.set(doc.id, { id: doc.id, ...data });
+                jakaroAvailableBots.add(doc.id);
+            });
+            console.log(`🎲 [Jakaro Bots] Loaded ${jakaroAvailableBots.size} bot profiles for Jakaro.`);
+        }).catch(err => console.error("Error loading Jakaro bots:", err));
+
+        db.collection('userProfiles').where('isBot', '==', true).onSnapshot(snap => {
+            snap.docChanges().forEach(change => {
+                if (change.type === 'added' || change.type === 'modified') {
+                    const doc = change.doc;
+                    jakaroBotProfiles.set(doc.id, { id: doc.id, ...doc.data() });
+                    jakaroAvailableBots.add(doc.id);
+                }
+            });
+        }, err => console.error("Jakaro bot sync error:", err));
+    } catch (e) {
+        console.error("Failed to init Jakaro bots:", e);
+    }
 }
 
-function registerJakaroHandlers(io, socket, db, admin) {
+// --- STOP BOT TIMERS FOR A ROOM ---
+function stopJakaroRoomTimers(roomId) {
+    const key = String(roomId);
+    const timers = jakaroRoomBotTimers.get(key);
+    if (timers) {
+        if (timers.initialTimer) clearTimeout(timers.initialTimer);
+        if (timers.intervalTimer) clearTimeout(timers.intervalTimer);
+        jakaroRoomBotTimers.delete(key);
+    }
+}
+
+// --- ATOMICALLY SEAT ONE BOT IN A JAKARO ROOM ---
+async function seatOneBotInJakaroRoom(roomId, db, io) {
+    if (jakaroBotProfiles.size === 0) return false;
     
-    socket.on('jakaro_join_room', (data) => {
-        const { roomId, userId, username, photoURL } = data || {};
-        
-        if (!roomId || !userId) {
-            socket.emit('jakaro_error', { message: 'Missing roomId or userId' });
-            return;
-        }
+    try {
+        const jakaroRef = db.collection('jakaroSessions').doc(String(roomId));
+        let seatedBotInfo = null;
+        let seatedIndex = null;
 
-        let gameState = activeJakaroGames.get(roomId);
-        if (!gameState) {
-            gameState = {
-                status: 'waiting',
-                players: {}, // mapped by seatIndex: 0, 1, 2, 3
-                startedAt: null
+        await db.runTransaction(async (t) => {
+            const docSnap = await t.get(jakaroRef);
+            if (!docSnap.exists) return;
+            const data = docSnap.data();
+
+            if (data.status !== 'pending' || data.password) return;
+
+            const maxPlayers = data.maxPlayers || 4;
+            const lockedSeats = data.lockedSeats || [];
+            const players = { ...(data.players || {}) };
+            const currentSeated = Object.keys(players).map(k => players[k]?.id).filter(Boolean);
+
+            if (currentSeated.length >= maxPlayers) return; // Room full
+
+            // Find first empty seat from 0, 1, 2, 3 that is not locked
+            let emptySeat = null;
+            for (let i = 0; i < 4; i++) {
+                if (lockedSeats.includes(i)) continue;
+                if (!players[i]) {
+                    emptySeat = i;
+                    break;
+                }
+            }
+            if (emptySeat === null) return;
+
+            // Pick a bot not already in this room
+            const candidates = Array.from(jakaroBotProfiles.values()).filter(b => !currentSeated.includes(b.id));
+            if (candidates.length === 0) return;
+
+            const chosenBot = candidates[Math.floor(Math.random() * candidates.length)];
+            const botPlayerInfo = {
+                id: chosenBot.id,
+                username: chosenBot.username || `Player_${Math.floor(Math.random() * 9000 + 1000)}`,
+                photoURL: chosenBot.photoURL || `https://i.pravatar.cc/150?u=${chosenBot.id}`,
+                isBot: true
             };
-            activeJakaroGames.set(roomId, gameState);
+
+            players[emptySeat] = botPlayerInfo;
+            const newSeated = Array.from(new Set([...currentSeated, chosenBot.id])).slice(0, 4);
+
+            t.update(jakaroRef, {
+                players: players,
+                seatedPlayerUserIds: newSeated,
+                playerUserIds: admin.firestore.FieldValue.arrayUnion(chosenBot.id)
+            });
+
+            seatedBotInfo = botPlayerInfo;
+            seatedIndex = emptySeat;
+        });
+
+        if (seatedBotInfo && seatedIndex !== null && io) {
+            console.log(`🤖 [Jakaro Bot] Bot "${seatedBotInfo.username}" sat in seat ${seatedIndex} in room ${roomId}.`);
+            io.to(String(roomId)).emit("jakaro_room_update", {
+                type: 'TAKE_SEAT',
+                seatIndex: seatedIndex,
+                player: seatedBotInfo,
+                userId: seatedBotInfo.id
+            });
+            return true;
+        }
+    } catch (e) {
+        console.error(`[Jakaro Bot] Error seating bot in room ${roomId}:`, e);
+    }
+    return false;
+}
+
+// --- SCHEDULE BOTS FOR PENDING ROOM (Initial delay, then every 2-3s) ---
+function scheduleJakaroBots(roomId, db, io, initialDelay = 5000) {
+    const key = String(roomId);
+    if (jakaroRoomBotTimers.has(key)) return;
+
+    const timerState = { initialTimer: null, intervalTimer: null };
+    jakaroRoomBotTimers.set(key, timerState);
+
+    console.log(`⏳ [Jakaro Bot] Scheduled bot entry for room ${roomId}: Waiting ${initialDelay / 1000}s...`);
+
+    timerState.initialTimer = setTimeout(async () => {
+        timerState.initialTimer = null;
+
+        const sessionDoc = await db.collection('jakaroSessions').doc(key).get();
+        if (!sessionDoc.exists) return stopJakaroRoomTimers(roomId);
+        const data = sessionDoc.data();
+
+        if (data.status !== 'pending' || data.password) {
+            return stopJakaroRoomTimers(roomId);
         }
 
-        if (gameState.status === 'playing') {
-            socket.emit('jakaro_error', { message: 'Game already in progress' });
-            return;
+        const maxPlayers = data.maxPlayers || 4;
+        const seated = data.seatedPlayerUserIds || [];
+        if (seated.length >= maxPlayers) {
+            return stopJakaroRoomTimers(roomId);
         }
 
-        // Check if player is already in the room
-        let playerSeat = Object.keys(gameState.players).find(seat => gameState.players[seat]?.id === userId);
-        
-        if (!playerSeat) {
-            // Find first empty seat
-            const emptySeat = [0, 1, 2, 3].find(seat => !gameState.players[seat]);
-            if (emptySeat !== undefined) {
-                gameState.players[emptySeat] = {
-                    id: userId,
-                    username: username || 'Player',
-                    photoURL: photoURL || `https://i.pravatar.cc/150?u=${userId}`,
-                    isBot: false,
-                    seatIndex: emptySeat
-                };
-            } else {
-                socket.emit('jakaro_error', { message: 'Room is full' });
+        // Seat first bot
+        await seatOneBotInJakaroRoom(roomId, db, io);
+
+        // Schedule remaining bots every 2-3 seconds
+        const scheduleNext = () => {
+            const nextDelay = Math.floor(Math.random() * 1000) + 2000;
+            timerState.intervalTimer = setTimeout(async () => {
+                timerState.intervalTimer = null;
+
+                const checkDoc = await db.collection('jakaroSessions').doc(key).get();
+                if (!checkDoc.exists) return stopJakaroRoomTimers(roomId);
+                const curData = checkDoc.data();
+
+                if (curData.status !== 'pending' || curData.password) {
+                    return stopJakaroRoomTimers(roomId);
+                }
+
+                const curMaxPlayers = curData.maxPlayers || 4;
+                const curSeated = curData.seatedPlayerUserIds || [];
+                if (curSeated.length >= curMaxPlayers) {
+                    console.log(`✅ [Jakaro Bot] Room ${roomId} full (${curSeated.length}/${curMaxPlayers}). Stopping bot join.`);
+                    return stopJakaroRoomTimers(roomId);
+                }
+
+                await seatOneBotInJakaroRoom(roomId, db, io);
+
+                const recheckDoc = await db.collection('jakaroSessions').doc(key).get();
+                if (recheckDoc.exists && recheckDoc.data().status === 'pending' && (recheckDoc.data().seatedPlayerUserIds || []).length < curMaxPlayers) {
+                    scheduleNext();
+                } else {
+                    stopJakaroRoomTimers(roomId);
+                }
+            }, nextDelay);
+        };
+
+        scheduleNext();
+    }, initialDelay);
+}
+
+// --- MONITOR PENDING JAKARO ROOMS ---
+function monitorPendingJakaroRooms(db, io) {
+    db.collection('jakaroSessions').where('status', '==', 'pending').onSnapshot((snapshot) => {
+        snapshot.forEach((doc) => {
+            const d = doc.data();
+            const roomId = doc.id;
+
+            if (d.password) {
+                stopJakaroRoomTimers(roomId);
                 return;
             }
-        }
 
-        socket.join(roomId);
-        
-        // Broadcast updated room state
-        io.to(roomId).emit('jakaro_room_update', gameState);
+            const maxPlayers = d.maxPlayers || 4;
+            const seatedIds = d.seatedPlayerUserIds || [];
+            if (seatedIds.length >= maxPlayers) {
+                stopJakaroRoomTimers(roomId);
+                return;
+            }
 
-        // If we just created the room or it's waiting, start bot matching timer
-        if (!jakaroBotTimers.has(roomId) && gameState.status === 'waiting') {
-            const botInterval = setInterval(() => {
-                const currentState = activeJakaroGames.get(roomId);
-                if (!currentState || currentState.status !== 'waiting') {
-                    clearInterval(botInterval);
-                    jakaroBotTimers.delete(roomId);
-                    return;
-                }
+            // Only enter bots if there is at least one real human player
+            const hasRealPlayer = seatedIds.some(id => !jakaroBotProfiles.has(id));
+            if (!hasRealPlayer) {
+                stopJakaroRoomTimers(roomId);
+                return;
+            }
 
-                const emptySeats = [0, 1, 2, 3].filter(seat => !currentState.players[seat]);
-                
-                if (emptySeats.length > 0) {
-                    // Add one bot
-                    const seatForBot = emptySeats[0];
-                    currentState.players[seatForBot] = generateRandomBot(seatForBot);
-                    io.to(roomId).emit('jakaro_room_update', currentState);
-                    
-                    // Check if full after adding bot
-                    if (emptySeats.length === 1) { // It was 1 before adding, now 0
-                        clearInterval(botInterval);
-                        jakaroBotTimers.delete(roomId);
-                        currentState.status = 'playing';
-                        currentState.startedAt = new Date().toISOString();
-                        
-                        setTimeout(() => {
-                            io.to(roomId).emit('jakaro_game_start', currentState);
-                        }, 1000); // Small delay for UX
-                    }
-                }
-            }, 2500); // Bot joins every 2.5 seconds
-            
-            jakaroBotTimers.set(roomId, botInterval);
+            if (!jakaroRoomBotTimers.has(String(roomId))) {
+                scheduleJakaroBots(roomId, db, io, 5000);
+            }
+        });
+    }, err => console.error("Jakaro pending rooms monitor error:", err));
+}
+
+// --- SETUP JAKARO ROUTES AND MONITORS ---
+function setupJakaroRoutes(app, db, io, admin) {
+    initJakaroBots(db);
+    if (io) {
+        monitorPendingJakaroRooms(db, io);
+    }
+}
+
+// --- SOCKET HANDLERS FOR JAKARO LOBBY & BOARD ---
+function registerJakaroHandlers(io, socket, db, admin) {
+    
+    // Join room channel
+    socket.on('jakaro_join_room', (data) => {
+        const { roomId } = data || {};
+        if (roomId) {
+            socket.join(String(roomId));
         }
     });
 
-    socket.on('jakaro_leave_room', (data) => {
+    // ⚡ 0ms INSTANT SOCKET SEAT TAKING / SWITCHING
+    socket.on('jakaro_take_seat', async (data, callback) => {
+        const { roomId, seatIndex, userId, player } = data || {};
+        if (!roomId || seatIndex === undefined || !userId) {
+            if (callback) callback({ success: false, error: 'Missing parameters' });
+            return;
+        }
+
+        try {
+            const jakaroRef = db.collection('jakaroSessions').doc(String(roomId));
+            let targetSeat = parseInt(seatIndex);
+
+            // 1. Instantly broadcast to all clients in the room for 0ms visual feedback
+            io.to(String(roomId)).emit('jakaro_room_update', {
+                type: 'TAKE_SEAT',
+                seatIndex: targetSeat,
+                player: player || { id: userId, username: 'Player', photoURL: null },
+                userId
+            });
+
+            if (callback) callback({ success: true, seatIndex: targetSeat });
+
+            // 2. Persist to Firestore in the background
+            await db.runTransaction(async (t) => {
+                const docSnap = await t.get(jakaroRef);
+                if (!docSnap.exists) return;
+                const d = docSnap.data();
+
+                const currentPlayers = { ...(d.players || {}) };
+                const lockedSeats = d.lockedSeats || [];
+                if (lockedSeats.includes(targetSeat)) return;
+
+                // If seat taken by another human player, abort
+                if (currentPlayers[targetSeat] && currentPlayers[targetSeat].id !== userId && !currentPlayers[targetSeat].isBot) {
+                    return;
+                }
+
+                // Remove user from all other seats (strictly one slot per player)
+                Object.keys(currentPlayers).forEach(k => {
+                    if (currentPlayers[k]?.id === userId) {
+                        delete currentPlayers[k];
+                    }
+                });
+
+                currentPlayers[targetSeat] = player || { id: userId, username: 'Player', photoURL: null };
+                const newSeated = Array.from(new Set(Object.values(currentPlayers).map(p => p?.id).filter(Boolean)));
+
+                t.update(jakaroRef, {
+                    players: currentPlayers,
+                    seatedPlayerUserIds: newSeated,
+                    playerUserIds: admin.firestore.FieldValue.arrayUnion(userId)
+                });
+            });
+        } catch (err) {
+            console.error('[Jakaro Socket] Take seat error:', err);
+            if (callback) callback({ success: false, error: err.message });
+        }
+    });
+
+    // ⚡ 0ms INSTANT SOCKET SPECTATING
+    socket.on('jakaro_spectate', async (data, callback) => {
+        const { roomId, userId } = data || {};
+        if (!roomId || !userId) {
+            if (callback) callback({ success: false });
+            return;
+        }
+
+        try {
+            io.to(String(roomId)).emit('jakaro_room_update', {
+                type: 'SPECTATE',
+                userId
+            });
+
+            if (callback) callback({ success: true });
+
+            const jakaroRef = db.collection('jakaroSessions').doc(String(roomId));
+            await db.runTransaction(async (t) => {
+                const docSnap = await t.get(jakaroRef);
+                if (!docSnap.exists) return;
+                const d = docSnap.data();
+
+                const currentPlayers = { ...(d.players || {}) };
+                Object.keys(currentPlayers).forEach(k => {
+                    if (currentPlayers[k]?.id === userId) {
+                        delete currentPlayers[k];
+                    }
+                });
+
+                const newSeated = (d.seatedPlayerUserIds || []).filter(id => id !== userId);
+                t.update(jakaroRef, {
+                    players: currentPlayers,
+                    seatedPlayerUserIds: newSeated,
+                    playerUserIds: admin.firestore.FieldValue.arrayUnion(userId)
+                });
+
+                if (d.status === 'pending' && !d.password) {
+                    stopJakaroRoomTimers(roomId);
+                    scheduleJakaroBots(roomId, db, io, 5000);
+                }
+            });
+        } catch (err) {
+            console.error('[Jakaro Socket] Spectate error:', err);
+            if (callback) callback({ success: false });
+        }
+    });
+
+    // ⚡ 0ms INSTANT SOCKET LEAVE ROOM
+    socket.on('jakaro_leave', async (data, callback) => {
         const { roomId, userId } = data || {};
         if (!roomId || !userId) return;
 
-        socket.leave(roomId);
-        
-        const gameState = activeJakaroGames.get(roomId);
-        if (gameState) {
-            // Find player seat
-            const seat = Object.keys(gameState.players).find(s => gameState.players[s]?.id === userId);
-            if (seat !== undefined) {
-                delete gameState.players[seat];
-                io.to(roomId).emit('jakaro_room_update', gameState);
-                
-                // If no real players left, cleanup room
-                const hasRealPlayers = Object.values(gameState.players).some(p => !p.isBot);
-                if (!hasRealPlayers) {
-                    const timer = jakaroBotTimers.get(roomId);
-                    if (timer) {
-                        clearInterval(timer);
-                        jakaroBotTimers.delete(roomId);
+        try {
+            socket.leave(String(roomId));
+            io.to(String(roomId)).emit('jakaro_room_update', {
+                type: 'LEAVE',
+                userId
+            });
+
+            if (callback) callback({ success: true });
+
+            const jakaroRef = db.collection('jakaroSessions').doc(String(roomId));
+            await db.runTransaction(async (t) => {
+                const docSnap = await t.get(jakaroRef);
+                if (!docSnap.exists) return;
+                const d = docSnap.data();
+
+                const currentPlayers = { ...(d.players || {}) };
+                Object.keys(currentPlayers).forEach(k => {
+                    if (currentPlayers[k]?.id === userId) {
+                        delete currentPlayers[k];
                     }
-                    activeJakaroGames.delete(roomId);
+                });
+
+                const newSeated = (d.seatedPlayerUserIds || []).filter(id => id !== userId);
+                const newPlayers = (d.playerUserIds || []).filter(id => id !== userId);
+
+                // If no real human players left, clean up bots and room
+                const remainingRealPlayers = newSeated.filter(id => !jakaroBotProfiles.has(id));
+                if (remainingRealPlayers.length === 0) {
+                    stopJakaroRoomTimers(roomId);
+                    t.delete(jakaroRef);
+                    return;
                 }
-            }
+
+                t.update(jakaroRef, {
+                    players: currentPlayers,
+                    seatedPlayerUserIds: newSeated,
+                    playerUserIds: newPlayers
+                });
+            });
+        } catch (err) {
+            console.error('[Jakaro Socket] Leave error:', err);
+        }
+    });
+
+    // ⚡ 0ms INSTANT SOCKET KICK PLAYER
+    socket.on('jakaro_kick_player', async (data) => {
+        const { roomId, seatIndex, targetUserId, hostUserId } = data || {};
+        if (!roomId || seatIndex === undefined || !targetUserId) return;
+
+        try {
+            io.to(String(roomId)).emit('jakaro_room_update', {
+                type: 'PLAYER_KICKED',
+                seatIndex: parseInt(seatIndex),
+                userId: targetUserId
+            });
+
+            const jakaroRef = db.collection('jakaroSessions').doc(String(roomId));
+            await db.runTransaction(async (t) => {
+                const docSnap = await t.get(jakaroRef);
+                if (!docSnap.exists) return;
+                const d = docSnap.data();
+                if (d.hostUserId !== hostUserId) return;
+
+                const currentPlayers = { ...(d.players || {}) };
+                delete currentPlayers[seatIndex];
+
+                const newSeated = (d.seatedPlayerUserIds || []).filter(id => id !== targetUserId);
+                t.update(jakaroRef, {
+                    players: currentPlayers,
+                    seatedPlayerUserIds: newSeated
+                });
+            });
+        } catch (err) {
+            console.error('[Jakaro Socket] Kick error:', err);
         }
     });
 }
 
 module.exports = {
-    registerJakaroHandlers
+    setupJakaroRoutes,
+    registerJakaroHandlers,
+    stopJakaroRoomTimers
 };
