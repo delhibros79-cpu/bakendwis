@@ -1,4 +1,5 @@
 const admin = require("firebase-admin");
+const { recordDailyTaskProgressForUsers } = require("./dailyTaskHelper");
 
 // --- IN-MEMORY BOT POOL FOR JAKARO ---
 const jakaroBotProfiles = new Map();
@@ -222,6 +223,54 @@ function setupJakaroRoutes(app, db, io, admin) {
     if (io) {
         monitorPendingJakaroRooms(db, io);
     }
+
+    if (app) {
+        app.post('/api/jakaro/leave', async (req, res) => {
+            const { roomId, userId, forceExit } = req.body || {};
+            if (!roomId) return res.status(400).json({ error: 'Missing roomId' });
+            try {
+                const jakaroRef = db.collection('jakaroSessions').doc(String(roomId));
+                const docSnap = await jakaroRef.get();
+                if (!docSnap.exists) {
+                    return res.json({ success: true, roomDeleted: true });
+                }
+                const d = docSnap.data();
+                if (d.status === 'completed') {
+                    stopJakaroRoomTimers(roomId);
+                    await jakaroRef.delete();
+                    if (io) io.to(String(roomId)).emit('jakaro_room_update', { type: 'ROOM_DELETED', roomId });
+                    return res.json({ success: true, roomDeleted: true });
+                }
+                // Keep active match alive so players can rejoin (matching Ludo)
+                if (d.status === 'playing' && !forceExit) {
+                    return res.json({ success: true, roomDeleted: false });
+                }
+                const currentPlayers = { ...(d.players || {}) };
+                if (userId) {
+                    Object.keys(currentPlayers).forEach(k => {
+                        if (currentPlayers[k]?.id === userId) delete currentPlayers[k];
+                    });
+                }
+                const newSeated = (d.seatedPlayerUserIds || []).filter(id => id !== userId);
+                const remainingRealPlayers = newSeated.filter(id => !jakaroBotProfiles.has(id));
+                if (remainingRealPlayers.length === 0) {
+                    stopJakaroRoomTimers(roomId);
+                    await jakaroRef.delete();
+                    if (io) io.to(String(roomId)).emit('jakaro_room_update', { type: 'ROOM_DELETED', roomId });
+                    return res.json({ success: true, roomDeleted: true });
+                }
+                await jakaroRef.update({
+                    players: currentPlayers,
+                    seatedPlayerUserIds: newSeated,
+                    playerUserIds: (d.playerUserIds || []).filter(id => id !== userId)
+                });
+                return res.json({ success: true, roomDeleted: false });
+            } catch (e) {
+                console.error("Jakaro HTTP leave error:", e);
+                return res.status(500).json({ error: e.message });
+            }
+        });
+    }
 }
 
 // --- SOCKET HANDLERS FOR JAKARO LOBBY & BOARD ---
@@ -229,9 +278,12 @@ function registerJakaroHandlers(io, socket, db, admin) {
     
     // Join room channel
     socket.on('jakaro_join_room', (data) => {
-        const { roomId } = data || {};
+        const { roomId, userId } = data || {};
         if (roomId) {
             socket.join(String(roomId));
+        }
+        if (userId && !socket.userId && (!socket.user || socket.user.uid === userId)) {
+            socket.userId = userId;
         }
     });
 
@@ -341,9 +393,9 @@ function registerJakaroHandlers(io, socket, db, admin) {
         }
     });
 
-    // ⚡ 0ms INSTANT SOCKET LEAVE ROOM
-    socket.on('jakaro_leave', async (data, callback) => {
-        const { roomId, userId } = data || {};
+    // Handle both jakaro_leave and jakaro_leave_room
+    const handleLeaveRoom = async (data, callback) => {
+        const { roomId, userId, forceExit } = data || {};
         if (!roomId || !userId) return;
 
         try {
@@ -361,6 +413,19 @@ function registerJakaroHandlers(io, socket, db, admin) {
                 if (!docSnap.exists) return;
                 const d = docSnap.data();
 
+                // If game already completed, delete the room completely!
+                if (d.status === 'completed') {
+                    stopJakaroRoomTimers(roomId);
+                    t.delete(jakaroRef);
+                    io.to(String(roomId)).emit('jakaro_room_update', { type: 'ROOM_DELETED', roomId });
+                    return;
+                }
+
+                // If match is active ('playing') and not an explicit force exit, do not remove player or delete room
+                if (d.status === 'playing' && !forceExit) {
+                    return;
+                }
+
                 const currentPlayers = { ...(d.players || {}) };
                 Object.keys(currentPlayers).forEach(k => {
                     if (currentPlayers[k]?.id === userId) {
@@ -376,6 +441,7 @@ function registerJakaroHandlers(io, socket, db, admin) {
                 if (remainingRealPlayers.length === 0) {
                     stopJakaroRoomTimers(roomId);
                     t.delete(jakaroRef);
+                    io.to(String(roomId)).emit('jakaro_room_update', { type: 'ROOM_DELETED', roomId });
                     return;
                 }
 
@@ -388,7 +454,11 @@ function registerJakaroHandlers(io, socket, db, admin) {
         } catch (err) {
             console.error('[Jakaro Socket] Leave error:', err);
         }
-    });
+    };
+
+    // ⚡ 0ms INSTANT SOCKET LEAVE ROOM
+    socket.on('jakaro_leave', handleLeaveRoom);
+    socket.on('jakaro_leave_room', handleLeaveRoom);
 
     // ⚡ 0ms INSTANT SOCKET KICK PLAYER
     socket.on('jakaro_kick_player', async (data) => {
@@ -420,6 +490,106 @@ function registerJakaroHandlers(io, socket, db, admin) {
             });
         } catch (err) {
             console.error('[Jakaro Socket] Kick error:', err);
+        }
+    });
+
+    // 🏆 GAME COMPLETED & AUTO-DELETE (as in Ludo game)
+    socket.on('jakaro_game_completed', async (data) => {
+        const { roomId, winner, winningTeam, rankings } = data || {};
+        if (!roomId) return;
+
+        const roomKey = String(roomId);
+        const requesterId = (socket.user && socket.user.uid) || socket.userId || null;
+
+        try {
+            const jakaroRef = db.collection('jakaroSessions').doc(roomKey);
+            let completionResult = null;
+
+            await db.runTransaction(async (t) => {
+                const docSnap = await t.get(jakaroRef);
+                if (!docSnap.exists) return;
+                const d = docSnap.data() || {};
+
+                // Only complete matches that were actively playing and not already credited
+                if (d.status !== 'playing' || d.dailyTaskCredited === true) return;
+
+                const seatedIds = Array.isArray(d.seatedPlayerUserIds) ? d.seatedPlayerUserIds : [];
+                const playerIds = Array.isArray(d.playerUserIds) ? d.playerUserIds : [];
+                if (requesterId && !seatedIds.includes(requesterId) && !playerIds.includes(requesterId)) {
+                    return;
+                }
+
+                const playersMap = d.players || {};
+                const humanSeatedIds = Object.values(playersMap)
+                    .filter(p => p && p.id && !p.isBot && !jakaroBotProfiles.has(p.id))
+                    .map(p => p.id);
+
+                t.update(jakaroRef, {
+                    status: 'completed',
+                    winner: winner || null,
+                    winningTeam: winningTeam || null,
+                    rankings: rankings || [],
+                    dailyTaskCredited: true,
+                    completedAt: admin.firestore.FieldValue.serverTimestamp()
+                });
+
+                completionResult = { humanSeatedIds };
+            });
+
+            if (!completionResult) return;
+
+            console.log(`🏆 [Jakaro Server] Room ${roomId} Game Completed! Winner: ${winner || winningTeam}`);
+
+            if (completionResult.humanSeatedIds.length > 0) {
+                recordDailyTaskProgressForUsers(db, admin, completionResult.humanSeatedIds, 'jakaroGames', 1, { maxCap: 1 })
+                    .catch(err => console.error('[DailyTasks] Jakaro task progress error:', err));
+            }
+
+            io.to(roomKey).emit('jakaro_room_update', {
+                type: 'GAME_COMPLETED',
+                roomId,
+                winner,
+                winningTeam,
+                rankings
+            });
+
+            // Auto-delete room from server 30 seconds after game completion (as in ludo)
+            setTimeout(async () => {
+                try {
+                    await jakaroRef.delete();
+                    console.log(`🗑️ [Jakaro Server] Room ${roomId} automatically deleted after completion.`);
+                    io.to(roomKey).emit('jakaro_room_update', { type: 'ROOM_DELETED', roomId });
+                } catch (e) {
+                    // ignore if already deleted
+                }
+            }, 30000);
+        } catch (err) {
+            console.error('[Jakaro Socket] Game completed error:', err);
+        }
+    });
+
+    // 🤖 AUTO-MOVE / AFK MODE TOGGLE (matching Ludo game)
+    socket.on('jakaro_set_auto', async (data) => {
+        const { roomId, seat, isAuto } = data || {};
+        if (!roomId || seat === undefined) return;
+        io.to(String(roomId)).emit('jakaro_room_update', {
+            type: 'AUTO_MODE_CHANGED',
+            seat: parseInt(seat),
+            isAuto: !!isAuto
+        });
+    });
+
+    // 🗑️ IMMEDIATE DELETE ROOM ON EXIT
+    socket.on('jakaro_delete_room', async (data) => {
+        const { roomId } = data || {};
+        if (!roomId) return;
+        try {
+            stopJakaroRoomTimers(roomId);
+            await db.collection('jakaroSessions').doc(String(roomId)).delete();
+            io.to(String(roomId)).emit('jakaro_room_update', { type: 'ROOM_DELETED', roomId });
+            console.log(`🗑️ [Jakaro Server] Room ${roomId} manually deleted.`);
+        } catch (err) {
+            console.error('[Jakaro Socket] Delete room error:', err);
         }
     });
 }

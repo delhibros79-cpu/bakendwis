@@ -63,6 +63,12 @@ service cloud.firestore {
       allow write: if false; 
     }
 
+    // COUPLE SYSTEM — Public read for leaderboard, server-only writes via Admin SDK
+    match /couples/{coupleId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
     // FAMILY SYSTEM — All writes go through server APIs for security
     match /families/{familyId} {
       allow read: if isSignedIn();
@@ -100,16 +106,18 @@ service cloud.firestore {
                       !request.resource.data.diff(resource.data).affectedKeys().hasAny([
                         'familyId', 'familyRole', 'familyName',
                         'coins', 'isVip', 'vipLevel', 'vipGrowthPts', 'vipExpiresAt',
+                        'hasPlayedGreedy', 'hasPlayedFruitGreedy',
                         'relegationPtsAccumulated', 'relegationPeriodEnd', 'activePurchaseToken',
                         'aura', 'auraToday', 'auraYesterday', 'textAura', 'xp', 'level',
                         'isBanned', 'banReason', 'bannedAt', 'titles', 'bffs',
                         'gamesPlayed', 'wins',
                         'vipGrowthToday', 'vipGrowthYesterday',
-                        'lastDailyCoinsClaimDate', 'lastDailyXpClaimDate', 'loginStreak',
+                        'lastDailyCoinsClaimDate', 'lastDailyXpClaimDate', 'loginStreak', 'dailyGameTasks',
                         'isOnline', 'lastActive',
                         'ownedFrameIds', 'ownedFramesExpiry',
-                        'cpPartner', 'cpLevel', 'cpPoints', 'marriedAt', 'cpLove', 'cpBlessing', 'cpBackground', 'cpRingId', 'ownedRings',
-                        'isPendingDeletion', 'deletionScheduledAt', 'deletionRequestedAt'
+                        'cpPartner', 'cpLevel', 'cpPoints', 'marriedAt', 'cpLove', 'cpBlessing', 'cpBackground', 'cpRingId', 'cpLetter', 'ownedRings', 'pendingCpProposal',
+                        'isPendingDeletion', 'deletionScheduledAt', 'deletionRequestedAt',
+                        'linkedProviders'
                       ]);
                       
       allow delete: if false; // All deletions must strictly go through secure server Admin SDK
@@ -431,6 +439,16 @@ service cloud.firestore {
     match /coupleGifts/{coupleId}/logs/{logId} {
       allow read: if isSignedIn();
       allow write: if false; 
+    }
+
+    match /couples/{coupleId} {
+      allow read: if isSignedIn();
+      allow write: if false; // Managed exclusively by server Admin SDK
+    }
+
+    match /cpProposals/{proposalId} {
+      allow read: if isSignedIn() && (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
+      allow write: if false; // Managed exclusively by server Admin SDK
     }
   }
 }

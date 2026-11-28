@@ -1,6 +1,7 @@
 // cronJobs.js
 const cron = require('node-cron');
 const admin = require('firebase-admin');
+const { expireAllDueProposals } = require('./cpProposalHelper');
 
 // VIP Logic Helpers
 const VIP_RELEGATION_RULES = {
@@ -246,33 +247,49 @@ function startCronJobs(db) {
                 }
 
                 // 7. Soulmate Title (Top 10 Couples in Blessing Ranking)
-                const topBlessingSnapshot = await db.collection('userProfiles')
+                const topBlessingSnapshot = await db.collection('couples')
                     .orderBy('cpBlessing', 'desc')
-                    .limit(20)
+                    .limit(10)
                     .get();
 
                 if (!topBlessingSnapshot.empty) {
                     topBlessingSnapshot.docs.forEach((doc) => {
-                        if (doc.data().cpBlessing > 0) {
-                            newTitleBatch.update(doc.ref, {
-                                'titles.soul': threeDaysFromNowNew
-                            });
+                        const cData = doc.data();
+                        if (cData.cpBlessing > 0) {
+                            if (cData.user1Id) {
+                                newTitleBatch.update(db.collection('userProfiles').doc(cData.user1Id), {
+                                    'titles.soul': threeDaysFromNowNew
+                                });
+                            }
+                            if (cData.user2Id) {
+                                newTitleBatch.update(db.collection('userProfiles').doc(cData.user2Id), {
+                                    'titles.soul': threeDaysFromNowNew
+                                });
+                            }
                         }
                     });
                 }
 
                 // 8. True Love Title (Top 10 Couples in Love Ranking)
-                const topLoveSnapshot = await db.collection('userProfiles')
+                const topLoveSnapshot = await db.collection('couples')
                     .orderBy('cpLove', 'desc')
-                    .limit(20)
+                    .limit(10)
                     .get();
 
                 if (!topLoveSnapshot.empty) {
                     topLoveSnapshot.docs.forEach((doc) => {
-                        if (doc.data().cpLove > 0) {
-                            newTitleBatch.update(doc.ref, {
-                                'titles.love': threeDaysFromNowNew
-                            });
+                        const cData = doc.data();
+                        if (cData.cpLove > 0) {
+                            if (cData.user1Id) {
+                                newTitleBatch.update(db.collection('userProfiles').doc(cData.user1Id), {
+                                    'titles.love': threeDaysFromNowNew
+                                });
+                            }
+                            if (cData.user2Id) {
+                                newTitleBatch.update(db.collection('userProfiles').doc(cData.user2Id), {
+                                    'titles.love': threeDaysFromNowNew
+                                });
+                            }
                         }
                     });
                 }
@@ -623,6 +640,7 @@ function startCronJobs(db) {
                         deletionRequestedAt: admin.firestore.FieldValue.delete(),
                         mobileNumber: admin.firestore.FieldValue.delete(),
                         gmailId: admin.firestore.FieldValue.delete(),
+                        linkedProviders: admin.firestore.FieldValue.delete(),
                         deviceId: admin.firestore.FieldValue.delete(),
                         lastKnownIp: admin.firestore.FieldValue.delete()
                     });
@@ -655,6 +673,32 @@ function startCronJobs(db) {
         } catch (error) {
             console.error('❌ Error in permanent account deletion cron:', error);
         }
+    });
+
+    // ==========================================
+    // CP PROPOSAL 24-HOUR AUTO-EXPIRY & RING RETURN
+    // Runs once daily at 02:00 AM IST to clean up overdue proposals and return rings
+    // (Active clients and /api/cp/* endpoints also auto-expire immediately after 24h)
+    // ==========================================
+    let isExpiringCpProposals = false;
+    const runCpProposalExpirySweep = async () => {
+        if (isExpiringCpProposals) return;
+        isExpiringCpProposals = true;
+        try {
+            const summary = await expireAllDueProposals(db, admin);
+            if (summary.expired > 0) {
+                console.log(`💍 Auto-expired ${summary.expired} CP proposal(s) and returned rings.`);
+            }
+        } catch (error) {
+            console.error('❌ Error in CP proposal auto-expiry sweep:', error);
+        } finally {
+            isExpiringCpProposals = false;
+        }
+    };
+
+    cron.schedule('0 2 * * *', runCpProposalExpirySweep, {
+        scheduled: true,
+        timezone: "Asia/Kolkata"
     });
 }
 

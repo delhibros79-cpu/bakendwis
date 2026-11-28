@@ -1,3 +1,5 @@
+const { recordDailyTaskProgress } = require('./dailyTaskHelper');
+
 const SLICES = [
     { id: 1, type: 'apple', label: '🍎', color: '#ff3b30', angle: 0 },
     { id: 2, type: 'lemon', label: '🍋', color: '#ffcc00', angle: 45 },
@@ -62,50 +64,43 @@ function startFruitGreedyGameLoop(io, db, admin) {
 }
 
 function pickWinningSlice(currentBets) {
-    let newPlayerBet = null;
     let totalBetPool = 0;
     const payouts = { chicken: 0, pizza: 0, burger: 0, fish: 0, apple: 0, lemon: 0, strawberry: 0, mango: 0 };
 
     for (const bet of currentBets) {
         totalBetPool += bet.amount;
-        payouts[bet.type] += (bet.amount * MULTIPLIERS[bet.type]);
-        
-        // Check for Beginner's Luck
-        if (bet.isNewPlayer && bet.amount <= 1000) {
-            newPlayerBet = bet.type;
+        if (payouts[bet.type] !== undefined) {
+            payouts[bet.type] += (bet.amount * MULTIPLIERS[bet.type]);
         }
     }
 
-    // Rule 1: Beginner's Luck (force win)
     let chosenType = null;
-    if (newPlayerBet) {
-        chosenType = newPlayerBet;
-    } 
-    // Rule 2: Rigged for Profit (If high stakes, pick lowest payout)
-    else if (totalBetPool > 5000) {
-        let lowestPayoutType = 'apple';
+
+    // Rule 1: High Stakes / House Edge Protection (If total pool > 5000)
+    // Pick randomly among the types that have the lowest payout so outcome is unpredictable
+    if (totalBetPool > 5000) {
         let lowestAmount = Infinity;
-        
         for (const type of Object.keys(payouts)) {
             if (payouts[type] < lowestAmount) {
                 lowestAmount = payouts[type];
-                lowestPayoutType = type;
             }
         }
         
-        chosenType = lowestPayoutType;
+        // Find ALL items tied for lowest payout and pick randomly among them
+        const tiedLowestTypes = Object.keys(payouts).filter(type => payouts[type] === lowestAmount);
+        chosenType = tiedLowestTypes[Math.floor(Math.random() * tiedLowestTypes.length)];
     } 
-    // Rule 3: Weighted Math (Normal Play)
+    // Rule 2: Balanced Normal Play (~90% RTP across all food items, 10% House Edge)
     else {
         const rand = Math.random();
-        if (rand < 0.15) chosenType = 'apple';
-        else if (rand < 0.30) chosenType = 'lemon';
-        else if (rand < 0.45) chosenType = 'strawberry';
-        else if (rand < 0.60) chosenType = 'mango';
-        else if (rand < 0.75) chosenType = 'fish'; // x10
-        else if (rand < 0.88) chosenType = 'burger'; // x15
-        else if (rand < 0.96) chosenType = 'pizza'; // x25
-        else chosenType = 'chicken'; // x45
+        if (rand < 0.1985) chosenType = 'apple';          // 19.85% (pays 5x)
+        else if (rand < 0.3970) chosenType = 'lemon';      // 19.85% (pays 5x)
+        else if (rand < 0.5955) chosenType = 'strawberry'; // 19.85% (pays 5x)
+        else if (rand < 0.7940) chosenType = 'mango';      // 19.85% (pays 5x)
+        else if (rand < 0.8840) chosenType = 'fish';       // 9.00%  (pays 10x) -> 90% RTP
+        else if (rand < 0.9440) chosenType = 'burger';     // 6.00%  (pays 15x) -> 90% RTP
+        else if (rand < 0.9800) chosenType = 'pizza';      // 3.60%  (pays 25x) -> 90% RTP
+        else chosenType = 'chicken';                       // 2.00%  (pays 45x) -> 90% RTP
     }
 
     const possibleSlices = SLICES.filter(s => s.type === chosenType);
@@ -160,7 +155,28 @@ function registerFruitGreedyGameHandlers(socket, db, admin) {
             return;
         }
         
-        if (!userId || !type || !amount || amount <= 0) return;
+        if (!userId || !type || typeof amount !== 'number' || isNaN(amount) || amount <= 0 || !Number.isInteger(amount)) {
+            socket.emit('fruit_greedy_bet_error', { message: 'Invalid bet parameters.' });
+            return;
+        }
+
+        if (!MULTIPLIERS[type]) {
+            socket.emit('fruit_greedy_bet_error', { message: 'Invalid bet type!' });
+            return;
+        }
+
+        // Verify socket identity
+        if (socket.user && socket.user.uid && socket.user.uid !== userId) {
+            socket.emit('fruit_greedy_bet_error', { message: 'Unauthorized bet attempt.' });
+            return;
+        }
+        if (socket.userId && socket.userId !== userId) {
+            socket.emit('fruit_greedy_bet_error', { message: 'Unauthorized bet attempt.' });
+            return;
+        }
+        if (!socket.userId) {
+            socket.userId = userId;
+        }
         
         try {
             const userRef = db.collection('userProfiles').doc(userId);
@@ -193,7 +209,10 @@ function registerFruitGreedyGameHandlers(socket, db, admin) {
             roundBets.push({ userId, type, amount, isNewPlayer });
             
             // Send success acknowledgement to THIS specific user only
-            socket.emit('fruit_greedy_bet_success', { type, amount }); 
+            socket.emit('fruit_greedy_bet_success', { type, amount });
+
+            recordDailyTaskProgress(db, admin, userId, 'fruitGreedyGames', 1, { maxCap: 1 })
+                .catch(err => console.error('[DailyTasks] Fruit Greedy task progress error:', err));
             
         } catch (e) {
             console.error(`[FruitGreedyGame] Error placing bet for user ${userId}:`, e);

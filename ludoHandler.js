@@ -1,4 +1,5 @@
 const admin = require("firebase-admin");
+const { recordDailyTaskProgressForUsers } = require("./dailyTaskHelper");
 
 const SAFE_ZONES = [0, 8, 13, 21, 26, 34, 39, 47];
 
@@ -509,6 +510,7 @@ async function performLudoMoveCore(roomId, tokenId, db, io, isBot = false, uid =
             updatedAt: admin.firestore.FieldValue.serverTimestamp()
         };
 
+        let completedUserIds = [];
         if (gameCompleted) {
             updatePayload.status = 'completed';
             updatePayload.diceValue = null;
@@ -521,6 +523,9 @@ async function performLudoMoveCore(roomId, tokenId, db, io, isBot = false, uid =
                 newWinners.push({ name: lastP.username, color: lastColor });
             }
             updatePayload.winners = newWinners;
+            completedUserIds = Object.values(session.players || {})
+                .filter(p => p && p.id && !p.isBot && !ludoBotProfiles.has(p.id))
+                .map(p => p.id);
         } else if ((steps === 6 || tokenCut || reachedHome) && !hasWonNow) {
             // Extra roll granted for rolling 6, cutting token, or reaching Home!
             updatePayload.diceValue = null;
@@ -542,7 +547,8 @@ async function performLudoMoveCore(roomId, tokenId, db, io, isBot = false, uid =
             fromPathIndex,
             toPosition,
             toPathIndex,
-            steps
+            steps,
+            completedUserIds
         };
     });
 
@@ -561,6 +567,11 @@ async function performLudoMoveCore(roomId, tokenId, db, io, isBot = false, uid =
             toPathIndex: resultPayload.toPathIndex,
             steps: resultPayload.steps
         });
+    }
+
+    if (resultPayload && resultPayload.completedUserIds && resultPayload.completedUserIds.length > 0) {
+        recordDailyTaskProgressForUsers(db, admin, resultPayload.completedUserIds, 'ludoGames', 1, { maxCap: 1 })
+            .catch(err => console.error('[DailyTasks] Ludo task progress error:', err));
     }
 
     // Auto-delete room from server 30 seconds after game completion

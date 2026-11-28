@@ -16,6 +16,17 @@ const db = admin.firestore();
 const { startCronJobs } = require('./cronJobs');
 startCronJobs(db);
 
+const {
+    PROPOSAL_TTL_MS,
+    RING_PRICES,
+    calculateRingAuraGain,
+    extractTimestampMillis,
+    resolveProposalExpiresAt,
+    applyReceiverRingAuraWrites,
+    expireProposalByIds,
+} = require('./cpProposalHelper');
+const { getIstDateString, claimDailyGameTask } = require('./dailyTaskHelper');
+
 const { startGreedyGameLoop, registerGreedyGameHandlers } = require('./greedyGameServer');
 const { startFruitGreedyGameLoop, registerFruitGreedyGameHandlers } = require('./fruitGreedyGameServer');
 const { registerSuperSlotHandlers } = require('./superSlotGameServer');
@@ -87,21 +98,12 @@ const SERVER_FRAMES = [
 ];
 
 
-const RING_PRICES = {
-    'ring_1': 4444,
-    'ring_2': 7777,
-    'ring_3': 88888,
-    'ring_4': 111111,
-    'ring_5': 250000,
-    'ring_6': 300000,
-    'ring_7': 500000
-};
 
 const SERVER_GIFTS = [
     { id: 'g1', name: 'Balloons', price: 100 },
-    { id: 'g2', name: 'Mojito', price: 300 },
+    { id: 'g2', name: 'Iced Lemon Cocktail', price: 300, type: 'svga' },
     { id: 'g3', name: 'Smooch', price: 1000 },
-    { id: 'g4', name: 'Luxury Car', price: 9999 },
+    { id: 'g4', name: 'Luxury Car', price: 9999, type: 'svga' },
     { id: 'g5', name: 'Balloon', price: 50 },
     { id: 'g6', name: 'Magic Pill', price: 90 },
     { id: 'g7', name: 'Sports Car', price: 10000 },
@@ -126,7 +128,7 @@ const SERVER_GIFTS = [
     { id: 'g24', name: 'Let\'s Travel', price: 400 },
     { id: 'g25', name: 'Lip Product', price: 100 },
     { id: 'g26', name: 'Lipstick', price: 150 },
-    { id: 'g27', name: 'Money', price: 1000 },
+    { id: 'g27', name: 'Gold Money Printer', price: 1000, type: 'svga' },
     { id: 'g28', name: 'Pancake', price: 60 },
     { id: 'g29', name: 'Pokie', price: 100 },
     { id: 'g30', name: 'Samosa', price: 20 },
@@ -143,7 +145,11 @@ const SERVER_GIFTS = [
     { id: 'g41', name: 'PK Gift', price: 10000 },
     { id: 'g42', name: 'Money Plane', price: 1000000 },
     { id: 'g43', name: 'Royal Perfume', price: 1200000 },
-    { id: 'g44', name: 'Party Time', price: 400000 }
+    { id: 'g44', name: 'Party Time', price: 400000 },
+    { id: 'g45', name: 'Indian Flag', price: 1500, type: 'svga' },
+    { id: 'g46', name: 'Pink Bouquet', price: 2500, type: 'svga' },
+    { id: 'g47', name: 'Golden Rose', price: 5000, type: 'svga' },
+    { id: 'g48', name: 'Emerald Jewelry', price: 15000, type: 'svga' }
 ];
 
 const voicePresence = new Map(); 
@@ -250,7 +256,13 @@ cron.schedule('0 * * * *', async () => {
 });
 
 const app = express();
-app.use('/gift', express.static('public/gift'));
+app.use('/gift', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    if (req.method === 'OPTIONS') return res.sendStatus(200);
+    next();
+}, express.static('public/gift'));
 const ALLOWED_ORIGINS = ['https://who-is-spy-backend.duckdns.org', 'https://whoisspy-voice.duckdns.org', 'capacitor://localhost', 'http://localhost', 'https://localhost', 'http://localhost:3000', 'https://localhost:3000', 'http://localhost:3001'];
 app.use(cors({
     origin: (origin, callback) => {
@@ -355,6 +367,200 @@ app.post('/api/cancel-delete-account', async (req, res) => {
         res.status(500).json({ error: 'Failed to restore account' });
     }
 });
+
+// --- SYNC LINKED AUTH PROVIDERS API (LINK-ONLY ACCOUNT UNIFICATION) ---
+app.post('/api/account/sync-linked-providers', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: 'Unauthorized: Missing or invalid token' });
+    }
+
+    let uid;
+    try {
+        const decoded = await admin.auth().verifyIdToken(authHeader.split(' ')[1]);
+        uid = decoded.uid;
+    } catch (e) {
+        return res.status(401).json({ error: 'Unauthorized: Token verification failed' });
+    }
+
+    try {
+        const profileRef = db.collection('userProfiles').doc(uid);
+        const [userRecord, profileSnap] = await Promise.all([
+            admin.auth().getUser(uid),
+            profileRef.get()
+        ]);
+
+        if (!profileSnap.exists) {
+            return res.status(404).json({ error: 'User profile not found' });
+        }
+
+        const providerData = Array.isArray(userRecord.providerData) ? userRecord.providerData : [];
+        const linkedProviders = Array.from(new Set(
+            providerData.map((p) => p && p.providerId).filter(Boolean)
+        ));
+
+        const googleProvider = providerData.find((p) => p && p.providerId === 'google.com');
+        const appleProvider = providerData.find((p) => p && p.providerId === 'apple.com');
+        const phoneProvider = providerData.find((p) => p && p.providerId === 'phone');
+
+        const resolvedEmail = (googleProvider && googleProvider.email) || userRecord.email || (appleProvider && appleProvider.email) || null;
+        const resolvedPhone = (phoneProvider && phoneProvider.phoneNumber) || userRecord.phoneNumber || null;
+
+        const updates = {
+            linkedProviders
+        };
+        if (resolvedEmail) {
+            updates.gmailId = resolvedEmail;
+            updates.email = resolvedEmail;
+        }
+        if (resolvedPhone) {
+            updates.mobileNumber = resolvedPhone;
+        }
+
+        await profileRef.update(updates);
+
+        const existingData = profileSnap.data() || {};
+        res.json({
+            success: true,
+            linkedProviders,
+            gmailId: resolvedEmail || existingData.gmailId || null,
+            mobileNumber: resolvedPhone || existingData.mobileNumber || null
+        });
+    } catch (error) {
+        console.error('[Sync Linked Providers API] Error:', error.message);
+        res.status(500).json({ error: 'Failed to sync linked providers' });
+    }
+});
+
+// --- PRE-CHECK PHONE AVAILABILITY BEFORE SENDING LINKING OTP ---
+const phoneCheckRateLimitMap = new Map();
+
+app.post('/api/account/check-phone-availability', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: 'Unauthorized: Missing or invalid token' });
+    }
+
+    let uid;
+    try {
+        const decoded = await admin.auth().verifyIdToken(authHeader.split(' ')[1]);
+        uid = decoded.uid;
+    } catch (e) {
+        return res.status(401).json({ error: 'Unauthorized: Token verification failed' });
+    }
+
+    // Per-UID rate limit: max 20 availability checks per 5 minutes to prevent scraping
+    const now = Date.now();
+    const WINDOW_MS = 5 * 60 * 1000;
+    const MAX_CHECKS = 20;
+    const rateEntry = phoneCheckRateLimitMap.get(uid);
+    if (rateEntry && now - rateEntry.windowStart < WINDOW_MS) {
+        if (rateEntry.count >= MAX_CHECKS) {
+            return res.status(429).json({
+                error: 'Too many phone checks. Please wait a few minutes before checking another number.'
+            });
+        }
+        rateEntry.count += 1;
+    } else {
+        phoneCheckRateLimitMap.set(uid, { windowStart: now, count: 1 });
+        setTimeout(() => {
+            const current = phoneCheckRateLimitMap.get(uid);
+            if (current && Date.now() - current.windowStart >= WINDOW_MS) {
+                phoneCheckRateLimitMap.delete(uid);
+            }
+        }, WINDOW_MS + 1000);
+    }
+
+    const rawPhone = typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber.trim() : '';
+    if (!rawPhone.startsWith('+')) {
+        return res.status(400).json({ error: 'Mobile number must include country code (e.g. +91).' });
+    }
+
+    const digits = rawPhone.replace(/\D/g, '');
+    const formattedPhone = `+${digits}`;
+    if (!/^\+[1-9]\d{9,14}$/.test(formattedPhone)) {
+        return res.status(400).json({ error: 'Please enter a valid mobile number with country code.' });
+    }
+
+    try {
+        const callerRecord = await admin.auth().getUser(uid);
+        const callerHasPhone = Array.isArray(callerRecord.providerData)
+            ? callerRecord.providerData.some((p) => p && p.providerId === 'phone')
+            : false;
+
+        if (callerHasPhone) {
+            return res.json({
+                success: true,
+                available: false,
+                alreadyLinkedToSelf: true,
+                phoneNumber: formattedPhone,
+                message: 'A mobile number is already linked to this account and cannot be unlinked or changed.'
+            });
+        }
+
+        let existingAuthUser = null;
+        try {
+            existingAuthUser = await admin.auth().getUserByPhoneNumber(formattedPhone);
+        } catch (authErr) {
+            const errCode = authErr?.code || authErr?.errorInfo?.code;
+            if (errCode !== 'auth/user-not-found') {
+                throw authErr;
+            }
+        }
+
+        if (existingAuthUser) {
+            if (existingAuthUser.uid === uid) {
+                return res.json({
+                    success: true,
+                    available: false,
+                    alreadyLinkedToSelf: true,
+                    phoneNumber: formattedPhone,
+                    message: 'This mobile number is already linked to your account.'
+                });
+            }
+            return res.json({
+                success: true,
+                available: false,
+                alreadyInUse: true,
+                phoneNumber: formattedPhone,
+                message: 'This mobile number is already linked with another account. Please enter an unused mobile number.'
+            });
+        }
+
+        // Secondary Firestore check (covers 7-day pending deletion profiles or legacy records)
+        const existingProfilesSnap = await db.collection('userProfiles')
+            .where('mobileNumber', '==', formattedPhone)
+            .limit(5)
+            .get();
+
+        const takenInProfiles = existingProfilesSnap.docs.some((profileDoc) => {
+            if (profileDoc.id === uid) return false;
+            const data = profileDoc.data() || {};
+            return data.isDeleted !== true;
+        });
+
+        if (takenInProfiles) {
+            return res.json({
+                success: true,
+                available: false,
+                alreadyInUse: true,
+                phoneNumber: formattedPhone,
+                message: 'This mobile number is already linked with another account. Please enter an unused mobile number.'
+            });
+        }
+
+        return res.json({
+            success: true,
+            available: true,
+            alreadyInUse: false,
+            phoneNumber: formattedPhone,
+            message: 'Mobile number is available.'
+        });
+    } catch (error) {
+        console.error('[Check Phone Availability API] Error:', error.message);
+        return res.status(500).json({ error: 'Unable to verify mobile number right now. Please try again.' });
+    }
+});
 const server = http.createServer(app);
 
 const io = new Server(server, {
@@ -376,6 +582,9 @@ setupCoinSellerRoutes(app, db, admin);
 
 const { setupFamilyRoutes } = require('./familyHandler');
 setupFamilyRoutes(app, db, admin);
+
+const { setupFriendRoutes } = require('./friendsHandler');
+setupFriendRoutes(app, db, admin);
 
 async function verifyUserAllowedInRoom(roomName, uid, dbInstance) {
     if (!roomName || !uid) return false;
@@ -470,7 +679,25 @@ app.post('/api/livekit-token', async (req, res) => {
         
         // ⚡ ULTRA-FAST TOKEN GENERATION: Try RAM first, skip userProfile read entirely!
         let roomData = null;
-        if (collectionName === 'voiceSessions' && activeRoomRAM.has(roomName)) {
+        if (collectionName === 'voiceSessions') {
+            // Always fetch fresh lock/password metadata from Firestore so updates from any client version take effect immediately
+            try {
+                const roomDoc = await db.collection('voiceSessions').doc(roomName).get();
+                if (roomDoc.exists) {
+                    roomData = roomDoc.data();
+                    if (activeRoomRAM.has(roomName)) {
+                        const ramRoom = activeRoomRAM.get(roomName);
+                        ramRoom.isLocked = !!roomData.isLocked;
+                        ramRoom.password = roomData.password || null;
+                    }
+                }
+            } catch (e) {
+                console.warn("[LiveKit Token] Firestore read fallback warning:", e.message);
+            }
+            if (!roomData && activeRoomRAM.has(roomName)) {
+                roomData = activeRoomRAM.get(roomName);
+            }
+        } else if (activeRoomRAM.has(roomName)) {
             roomData = activeRoomRAM.get(roomName);
         } else {
             // Fallback to Firestore if not in RAM (e.g. game rooms or unloaded voice rooms)
@@ -482,12 +709,25 @@ app.post('/api/livekit-token', async (req, res) => {
             const uid = String(participantId);
             if (collectionName === 'voiceSessions' && roomData.status !== 'deleted') {
                 if (roomData.isLocked) {
-                    const playerIds = roomData.playerUserIds || [];
-                    const seatedIds = roomData.seatedPlayerUserIds || [];
-                    const visitedIds = roomData.visitedUserIds || [];
                     const adminIds = roomData.adminUserIds || [];
                     const hostId = roomData.hostUserId;
-                    isAllowed = (hostId === uid || adminIds.includes(uid) || playerIds.includes(uid) || seatedIds.includes(uid) || visitedIds.includes(uid));
+                    const reqPassword = req.body.password;
+                    const isInvite = req.body.isInvite === true || req.body.isInvite === 'true';
+
+                    const passwordMatches = roomData.password != null && reqPassword != null && String(roomData.password).trim() === String(reqPassword).trim();
+
+                    const ramRoom = activeRoomRAM.get(roomName);
+                    const ramPlayers = ramRoom?.playerUserIds || [];
+                    const ramSeated = Object.values(ramRoom?.players || {}).filter(p => p && p.id).map(p => String(p.id));
+                    const docPlayers = roomData.playerUserIds || [];
+                    const docSeated = roomData.seatedPlayerUserIds || [];
+                    const isAlreadyInRoom = ramPlayers.includes(uid) || ramSeated.includes(uid) || docPlayers.includes(uid) || docSeated.includes(uid);
+
+                    if (hostId === uid || adminIds.includes(uid) || isInvite || passwordMatches || isAlreadyInRoom) {
+                        isAllowed = true;
+                    } else {
+                        isAllowed = false;
+                    }
                 }
             } else if ((collectionName === 'gameSessions' || collectionName === 'ludoSessions') && !roomData.password && roomData.status !== 'deleted') {
                 isAllowed = true;
@@ -599,7 +839,7 @@ app.post('/api/claim-daily-reward', async (req, res) => {
         return res.status(401).json({ error: 'Unauthorized: Token verification failed' });
     }
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getIstDateString();
     const claimField = rewardType === 'coins' ? 'lastDailyCoinsClaimDate' : (rewardType === 'diamonds' ? 'lastDailyDiamondsClaimTimestamp' : 'lastDailyXpClaimDate');
 
     try {
@@ -687,6 +927,39 @@ app.post('/api/claim-daily-reward', async (req, res) => {
     }
 });
 
+// --- SECURE DAILY GAME TASK CLAIM API (IST RESET + TRANSACTIONAL VERIFICATION) ---
+app.post('/api/tasks/claim', async (req, res) => {
+    const { taskId } = req.body || {};
+    if (!taskId || typeof taskId !== 'string') {
+        return res.status(400).json({ error: 'Invalid taskId requested' });
+    }
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: 'Unauthorized: Missing or invalid token' });
+    }
+
+    let uid;
+    try {
+        const decoded = await admin.auth().verifyIdToken(authHeader.split(' ')[1]);
+        uid = decoded.uid;
+    } catch (e) {
+        console.warn('[Daily Tasks API] Auth error:', e.message);
+        return res.status(401).json({ error: 'Unauthorized: Token verification failed' });
+    }
+
+    try {
+        const result = await claimDailyGameTask(db, admin, uid, taskId);
+        return res.json(result);
+    } catch (error) {
+        const statusCode = error.statusCode || 500;
+        if (statusCode >= 500) {
+            console.error('[Daily Tasks API] Claim error:', error.message);
+        }
+        return res.status(statusCode).json({ error: error.message || 'Failed to claim task reward' });
+    }
+});
+
 // --- SECURE SHOP PURCHASE FRAME API ---
 app.post('/api/shop/purchase-frame', async (req, res) => {
     const { frameId, purchaseDuration } = req.body;
@@ -746,15 +1019,6 @@ app.post('/api/shop/purchase-frame', async (req, res) => {
                 coins: updatedCoins,
                 ownedFrameIds: newOwnedFrameIds,
                 [`ownedFramesExpiry.${String(frameId)}`]: newExpiryTime
-            });
-
-            const ledgerRef = userRef.collection("coinLedger").doc();
-            t.set(ledgerRef, {
-                amount: -price,
-                type: 'purchased_frame',
-                frameId: String(frameId),
-                duration: purchaseDuration,
-                timestamp: admin.firestore.FieldValue.serverTimestamp()
             });
         });
 
@@ -821,14 +1085,6 @@ app.post('/api/shop/purchase-ring', async (req, res) => {
                 coins: updatedCoins,
                 ownedRings: newOwnedRings
             });
-
-            const ledgerRef = userRef.collection("coinLedger").doc();
-            t.set(ledgerRef, {
-                amount: -price,
-                type: 'purchased_ring',
-                ringId: String(ringId),
-                timestamp: admin.firestore.FieldValue.serverTimestamp()
-            });
         });
 
         res.json({ success: true, ringId: String(ringId), coins: updatedCoins });
@@ -839,9 +1095,24 @@ app.post('/api/shop/purchase-ring', async (req, res) => {
 });
 
 // --- CP PROPOSAL APIs ---
+function createCpHttpError(status, message) {
+    const err = new Error(message);
+    err.httpStatus = status;
+    return err;
+}
+
 app.post('/api/cp/send-proposal', async (req, res) => {
-    const { ringId, targetUserId } = req.body;
-    if (!ringId || !targetUserId) return res.status(400).json({ error: 'Missing parameters' });
+    const ringId = typeof req.body?.ringId === 'string' || typeof req.body?.ringId === 'number'
+        ? String(req.body.ringId).trim()
+        : '';
+    const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
+
+    if (!ringId || !targetUserId) {
+        return res.status(400).json({ error: 'Missing parameters' });
+    }
+    if (!Object.prototype.hasOwnProperty.call(RING_PRICES, ringId)) {
+        return res.status(400).json({ error: 'Invalid ring' });
+    }
 
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized' });
@@ -854,59 +1125,111 @@ app.post('/api/cp/send-proposal', async (req, res) => {
         return res.status(401).json({ error: 'Unauthorized' });
     }
 
+    if (targetUserId === uid) {
+        return res.status(400).json({ error: 'You cannot send a ring proposal to yourself.' });
+    }
+
     try {
+        const nowMs = Date.now();
         const userRef = db.collection('userProfiles').doc(uid);
         const targetRef = db.collection('userProfiles').doc(targetUserId);
-
-        let dmId = [uid, targetUserId].sort().join('_');
+        const dmId = [uid, targetUserId].sort().join('_');
         const dmRef = db.collection('directMessages').doc(dmId);
 
+        // Lazy-expire sender's stale pending proposal if its 24h timer already elapsed
+        const preSenderDoc = await userRef.get();
+        if (!preSenderDoc.exists) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+        const prePending = preSenderDoc.data()?.pendingCpProposal;
+        if (prePending && prePending.proposalId) {
+            const preExpiresAt = extractTimestampMillis(prePending.expiresAt);
+            if (preExpiresAt && nowMs >= preExpiresAt) {
+                await expireProposalByIds(db, admin, {
+                    proposalId: prePending.proposalId,
+                    dmId: prePending.dmId,
+                    messageId: prePending.messageId,
+                    nowMs,
+                });
+            }
+        }
+
+        let responsePayload = { success: true };
+
         await db.runTransaction(async (t) => {
-            const doc = await t.get(userRef);
-            if (!doc.exists) throw new Error("User not found");
-            
-            const targetDoc = await t.get(targetRef);
-            if (!targetDoc.exists) throw new Error("Target user not found");
+            const [doc, targetDoc, dmDoc] = await Promise.all([
+                t.get(userRef),
+                t.get(targetRef),
+                t.get(dmRef),
+            ]);
 
-            // Fix: read dmDoc before doing any updates
-            const dmDoc = await t.get(dmRef);
+            if (!doc.exists) throw createCpHttpError(404, "User not found");
+            if (!targetDoc.exists || targetDoc.data()?.isDeleted) throw createCpHttpError(404, "Target user not found");
 
-            const data = doc.data();
-            const targetData = targetDoc.data();
-            
-            const currentOwnedRings = data.ownedRings || [];
-            if (!currentOwnedRings.includes(String(ringId))) throw new Error("You don't own this ring");
+            const data = doc.data() || {};
+            const targetData = targetDoc.data() || {};
+
+            const myBlocked = Array.isArray(data.blockedUsers) ? data.blockedUsers : [];
+            const theirBlocked = Array.isArray(targetData.blockedUsers) ? targetData.blockedUsers : [];
+            if (myBlocked.includes(targetUserId) || theirBlocked.includes(uid)) {
+                throw createCpHttpError(403, "Cannot send a ring to this user.");
+            }
 
             if (data.cpPartner && data.cpPartner !== targetUserId) {
-                throw new Error("First take divorce");
+                throw createCpHttpError(400, "First take divorce");
             }
 
-            // Lock ring: remove ONLY ONE copy from inventory
-            const ringIndex = currentOwnedRings.indexOf(String(ringId));
-            const newOwnedRings = [...currentOwnedRings];
-            if (ringIndex > -1) {
-                newOwnedRings.splice(ringIndex, 1);
-            }
-            t.update(userRef, { ownedRings: newOwnedRings });
-
-            // Check if they are already a Couple
             const isAlreadyCP = data.cpPartner === targetUserId;
 
+            if (!isAlreadyCP) {
+                if (data.pendingCpProposal) {
+                    throw createCpHttpError(
+                        400,
+                        "You already have a pending CP proposal. Wait until it is accepted, rejected, or expires after 24 hours."
+                    );
+                }
+                if (targetData.cpPartner) {
+                    throw createCpHttpError(400, "This user is already in a CP.");
+                }
+            }
+
+            const currentOwnedRings = Array.isArray(data.ownedRings) ? data.ownedRings : [];
+            const ringIndex = currentOwnedRings.indexOf(ringId);
+            if (ringIndex === -1) {
+                throw createCpHttpError(400, "You don't own this ring");
+            }
+
+            // Lock ring: remove ONLY ONE copy from sender's inventory
+            const newOwnedRings = [...currentOwnedRings];
+            newOwnedRings.splice(ringIndex, 1);
+
             if (isAlreadyCP) {
-                // Just gift the ring directly without a proposal
-                const targetOwnedRings = targetData.ownedRings || [];
-                const auraGain = Math.floor((RING_PRICES[String(ringId)] || 0) / 5);
-                
-                t.update(targetRef, { 
-                    ownedRings: [...targetOwnedRings, String(ringId)],
-                    aura: admin.firestore.FieldValue.increment(auraGain)
+                // Already CP partners: gift the ring directly and grant aura (price / 5) to receiver only
+                const targetOwnedRings = Array.isArray(targetData.ownedRings) ? targetData.ownedRings : [];
+                const auraGain = calculateRingAuraGain(ringId);
+                const receiverAuraUpdates = applyReceiverRingAuraWrites(t, {
+                    db,
+                    adminSdk: admin,
+                    receiverRef: targetRef,
+                    receiverData: targetData,
+                    senderId: uid,
+                    senderData: data,
+                    ringId,
+                    auraGain,
+                    type: 'received_cp_ring',
                 });
-                
+
+                t.update(userRef, { ownedRings: newOwnedRings });
+                t.update(targetRef, {
+                    ownedRings: [...targetOwnedRings, ringId],
+                    ...receiverAuraUpdates,
+                });
+
                 const dmUpdateData = {
                     lastMessageText: '💍 Sent a CP Ring Gift',
                     lastMessageSentAt: admin.firestore.FieldValue.serverTimestamp(),
                     lastMessageSenderId: uid,
-                    [`unreadCounts.${targetUserId}`]: admin.firestore.FieldValue.increment(1)
+                    [`unreadCounts.${targetUserId}`]: admin.firestore.FieldValue.increment(1),
                 };
                 if (!dmDoc.exists) {
                     t.set(dmRef, {
@@ -915,8 +1238,8 @@ app.post('/api/cp/send-proposal', async (req, res) => {
                         participants: [uid, targetUserId],
                         participantInfo: {
                             [uid]: { username: data.username, photoURL: data.photoURL || null },
-                            [targetUserId]: { username: targetData.username, photoURL: targetData.photoURL || null }
-                        }
+                            [targetUserId]: { username: targetData.username, photoURL: targetData.photoURL || null },
+                        },
                     });
                 } else {
                     t.update(dmRef, dmUpdateData);
@@ -927,17 +1250,57 @@ app.post('/api/cp/send-proposal', async (req, res) => {
                     senderId: uid,
                     text: 'Sent a CP Ring Gift',
                     type: 'cp_ring_gift',
-                    ringId: String(ringId),
+                    ringId,
+                    auraGained: auraGain,
                     sentAt: admin.firestore.FieldValue.serverTimestamp(),
-                    status: 'accepted'
+                    status: 'accepted',
                 });
+
+                responsePayload = { success: true, mode: 'ring_gift', auraGained: auraGain };
             } else {
-                // Send a CP Proposal
+                // Single active proposal with 24-hour auto-expiry timer
+                const txNow = Date.now();
+                const expiresAt = txNow + PROPOSAL_TTL_MS;
+                const messageRef = dmRef.collection('messages').doc();
+                const proposalId = messageRef.id;
+                const proposalRef = db.collection('cpProposals').doc(proposalId);
+
+                t.update(userRef, {
+                    ownedRings: newOwnedRings,
+                    pendingCpProposal: {
+                        proposalId,
+                        dmId,
+                        messageId: messageRef.id,
+                        senderId: uid,
+                        receiverId: targetUserId,
+                        receiverName: targetData.username || 'Player',
+                        receiverPhoto: targetData.photoURL || null,
+                        ringId,
+                        createdAt: txNow,
+                        expiresAt,
+                    },
+                });
+
+                t.set(proposalRef, {
+                    id: proposalId,
+                    dmId,
+                    messageId: messageRef.id,
+                    senderId: uid,
+                    receiverId: targetUserId,
+                    ringId,
+                    status: 'pending',
+                    createdAt: txNow,
+                    expiresAt,
+                    pendingExpiresAt: expiresAt,
+                    pendingReceiverId: targetUserId,
+                    pendingDmId: dmId,
+                });
+
                 const dmUpdateData = {
                     lastMessageText: '💍 Sent a CP Proposal',
                     lastMessageSentAt: admin.firestore.FieldValue.serverTimestamp(),
                     lastMessageSenderId: uid,
-                    [`unreadCounts.${targetUserId}`]: admin.firestore.FieldValue.increment(1)
+                    [`unreadCounts.${targetUserId}`]: admin.firestore.FieldValue.increment(1),
                 };
                 if (!dmDoc.exists) {
                     t.set(dmRef, {
@@ -946,27 +1309,30 @@ app.post('/api/cp/send-proposal', async (req, res) => {
                         participants: [uid, targetUserId],
                         participantInfo: {
                             [uid]: { username: data.username, photoURL: data.photoURL || null },
-                            [targetUserId]: { username: targetData.username, photoURL: targetData.photoURL || null }
-                        }
+                            [targetUserId]: { username: targetData.username, photoURL: targetData.photoURL || null },
+                        },
                     });
                 } else {
                     t.update(dmRef, dmUpdateData);
                 }
 
-                // Inject proposal message
-                const messageRef = dmRef.collection('messages').doc();
                 t.set(messageRef, {
                     senderId: uid,
                     text: 'Sent a CP Proposal',
                     type: 'cp_proposal',
-                    ringId: String(ringId),
+                    proposalId,
+                    ringId,
                     sentAt: admin.firestore.FieldValue.serverTimestamp(),
-                    status: 'pending'
+                    createdAtMs: txNow,
+                    expiresAt,
+                    status: 'pending',
                 });
+
+                responsePayload = { success: true, mode: 'proposal', proposalId, expiresAt };
             }
         });
 
-        // Notify via socket
+        // Notify target via socket
         for (const [socketId, userInfo] of socketUserMap.entries()) {
             if (userInfo && userInfo.userId === targetUserId) {
                 const targetSocket = io.sockets.sockets.get(socketId);
@@ -974,14 +1340,16 @@ app.post('/api/cp/send-proposal', async (req, res) => {
             }
         }
 
-        res.json({ success: true });
+        res.json(responsePayload);
     } catch (error) {
-        res.status(500).json({ error: error.message || 'Failed to send proposal' });
+        const status = error.httpStatus || 500;
+        res.status(status).json({ error: error.message || 'Failed to send proposal' });
     }
 });
 
 app.post('/api/cp/accept-proposal', async (req, res) => {
-    const { messageId, targetUserId } = req.body;
+    const messageId = typeof req.body?.messageId === 'string' ? req.body.messageId.trim() : '';
+    const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
     if (!messageId || !targetUserId) return res.status(400).json({ error: 'Missing parameters' });
 
     const authHeader = req.headers.authorization;
@@ -990,69 +1358,386 @@ app.post('/api/cp/accept-proposal', async (req, res) => {
     let uid;
     try {
         const decoded = await admin.auth().verifyIdToken(authHeader.split(' ')[1]);
-        uid = decoded.uid; // This is the person accepting (the target of the proposal)
+        uid = decoded.uid; // This is the person accepting (the receiver of the proposal)
     } catch (e) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
 
+    if (targetUserId === uid) {
+        return res.status(400).json({ error: 'Invalid target user' });
+    }
+
+    const dmId = [uid, targetUserId].sort().join('_'); // targetUserId is the sender of proposal
+    const dmRef = db.collection('directMessages').doc(dmId);
+    const messageRef = dmRef.collection('messages').doc(messageId);
+    const proposalRef = db.collection('cpProposals').doc(messageId);
+
     try {
-        const dmId = [uid, targetUserId].sort().join('_'); // targetUserId is the sender of proposal
-        const dmRef = db.collection('directMessages').doc(dmId);
-        const messageRef = dmRef.collection('messages').doc(messageId);
-        
+        // Pre-check expiry so an already-expired proposal commits its ring return instead of aborting
+        const [preMsgDoc, prePropDoc] = await Promise.all([messageRef.get(), proposalRef.get()]);
+        if (preMsgDoc.exists || prePropDoc.exists) {
+            const preMsgData = preMsgDoc.exists ? preMsgDoc.data() : null;
+            const prePropData = prePropDoc.exists ? prePropDoc.data() : null;
+            const preStatus = preMsgData?.status || prePropData?.status;
+            const preExpiresAt = resolveProposalExpiresAt(preMsgData, prePropData);
+            if (preStatus === 'pending' && preExpiresAt && Date.now() >= preExpiresAt) {
+                await expireProposalByIds(db, admin, {
+                    proposalId: messageId,
+                    dmId,
+                    messageId,
+                    nowMs: Date.now(),
+                });
+                return res.status(400).json({
+                    error: 'This CP proposal has expired after 24 hours. The ring has been returned to the sender.',
+                    expired: true,
+                });
+            }
+        }
+
         const myRef = db.collection('userProfiles').doc(uid);
         const partnerRef = db.collection('userProfiles').doc(targetUserId);
 
-        await db.runTransaction(async (t) => {
-            const msgDoc = await t.get(messageRef);
-            if (!msgDoc.exists) throw new Error("Message not found");
-            const msgData = msgDoc.data();
-            
-            if (msgData.type !== 'cp_proposal' || msgData.status !== 'pending') {
-                throw new Error("Invalid proposal state");
-            }
-            if (msgData.senderId !== targetUserId) throw new Error("Invalid sender");
+        // Single-field queries (no custom composite index needed) to clean up competing proposals once married
+        const [acceptorIncomingSnap, senderIncomingSnap] = await Promise.all([
+            db.collection('cpProposals').where('pendingReceiverId', '==', uid).limit(20).get(),
+            db.collection('cpProposals').where('pendingReceiverId', '==', targetUserId).limit(20).get(),
+        ]);
 
-            const myDoc = await t.get(myRef);
-            const partnerDoc = await t.get(partnerRef);
+        let acceptedAuraGain = 0;
+
+        await db.runTransaction(async (t) => {
+            const [msgDoc, proposalDoc, dmDoc, myDoc, partnerDoc] = await Promise.all([
+                t.get(messageRef),
+                t.get(proposalRef),
+                t.get(dmRef),
+                t.get(myRef),
+                t.get(partnerRef),
+            ]);
+
+            if (!msgDoc.exists) throw createCpHttpError(404, "Message not found");
+            const msgData = msgDoc.data() || {};
+            const proposalData = proposalDoc.exists ? (proposalDoc.data() || {}) : null;
+
+            if (msgData.type !== 'cp_proposal' || msgData.status !== 'pending') {
+                throw createCpHttpError(400, "Invalid proposal state");
+            }
+            if (msgData.senderId !== targetUserId || msgData.senderId === uid) {
+                throw createCpHttpError(403, "Only the proposal recipient can accept it.");
+            }
+
+            const txNow = Date.now();
+            const expiresAt = resolveProposalExpiresAt(msgData, proposalData);
+            if (expiresAt && txNow >= expiresAt) {
+                throw createCpHttpError(409, "PROPOSAL_EXPIRED");
+            }
+
+            if (!myDoc.exists || !partnerDoc.exists) {
+                throw createCpHttpError(404, "Player profile not found");
+            }
 
             const myData = myDoc.data() || {};
             const partnerData = partnerDoc.data() || {};
 
-            if (myData.cpPartner) throw new Error("You are already married! First take divorce.");
-            if (partnerData.cpPartner) throw new Error("This user is already married to someone else!");
+            if (myData.cpPartner) throw createCpHttpError(400, "You are already married! First take divorce.");
+            if (partnerData.cpPartner) throw createCpHttpError(400, "This user is already married to someone else!");
 
-            t.update(messageRef, { status: 'accepted' });
-            
-            const myOwned = myData.ownedRings || [];
-            const partnerOwned = partnerData.ownedRings || [];
-            
-            const newMyOwned = [...myOwned, msgData.ringId];
-            const newPartnerOwned = [...partnerOwned, msgData.ringId];
-            
-            const auraGain = Math.floor((RING_PRICES[String(msgData.ringId)] || 0) / 5);
+            // Collect competing pending proposal IDs (acceptor's outgoing proposal, plus other incoming proposals)
+            const candidateIds = new Set();
+            if (myData.pendingCpProposal?.proposalId && myData.pendingCpProposal.proposalId !== messageId) {
+                candidateIds.add(myData.pendingCpProposal.proposalId);
+            }
+            acceptorIncomingSnap.forEach((docSnap) => {
+                if (docSnap.id !== messageId) candidateIds.add(docSnap.id);
+            });
+            senderIncomingSnap.forEach((docSnap) => {
+                if (docSnap.id !== messageId) candidateIds.add(docSnap.id);
+            });
 
-            t.update(myRef, { cpPartner: targetUserId, cpLevel: 1, cpPoints: 0, marriedAt: admin.firestore.FieldValue.serverTimestamp(), cpLove: 0, cpBlessing: 0, cpBackground: null, cpRingId: msgData.ringId, ownedRings: newMyOwned, aura: admin.firestore.FieldValue.increment(auraGain) });
-            t.update(partnerRef, { cpPartner: uid, cpLevel: 1, cpPoints: 0, marriedAt: admin.firestore.FieldValue.serverTimestamp(), cpLove: 0, cpBlessing: 0, cpBackground: null, cpRingId: msgData.ringId, ownedRings: newPartnerOwned });
-            
+            // Phase 1: Read all competing proposals, DM docs, message docs, and sender docs BEFORE writes
+            const competingEntries = [];
+            const senderDocCache = new Map([
+                [uid, { ref: myRef, doc: myDoc, data: myData }],
+                [targetUserId, { ref: partnerRef, doc: partnerDoc, data: partnerData }],
+            ]);
+
+            const preReadCandidates = await Promise.all(
+                Array.from(candidateIds).map(async (candId) => {
+                    const cPropRef = db.collection('cpProposals').doc(candId);
+                    const cPropDoc = await t.get(cPropRef);
+                    const cPropData = cPropDoc.exists ? (cPropDoc.data() || {}) : null;
+
+                    let cDmId = cPropData?.dmId || null;
+                    let cMsgId = cPropData?.messageId || candId;
+                    if (!cDmId && myData.pendingCpProposal?.proposalId === candId) {
+                        cDmId = myData.pendingCpProposal.dmId || null;
+                        cMsgId = myData.pendingCpProposal.messageId || candId;
+                    }
+
+                    const cDmRef = cDmId ? db.collection('directMessages').doc(cDmId) : null;
+                    const cMsgRef = (cDmRef && cMsgId) ? cDmRef.collection('messages').doc(cMsgId) : null;
+                    const [cDmDoc, cMsgDoc] = await Promise.all([
+                        cDmRef ? t.get(cDmRef) : Promise.resolve(null),
+                        cMsgRef ? t.get(cMsgRef) : Promise.resolve(null),
+                    ]);
+                    return { candId, cPropRef, cPropDoc, cPropData, cDmRef, cDmDoc, cMsgRef, cMsgDoc };
+                })
+            );
+
+            const missingSenderIds = new Set();
+            for (const entry of preReadCandidates) {
+                const cMsgData = entry.cMsgDoc?.exists ? entry.cMsgDoc.data() : null;
+                const status = cMsgData?.status || entry.cPropData?.status;
+                if (status !== 'pending') continue;
+                const cSenderId = entry.cPropData?.senderId || cMsgData?.senderId || null;
+                if (cSenderId && !senderDocCache.has(cSenderId)) {
+                    missingSenderIds.add(cSenderId);
+                }
+                competingEntries.push({ ...entry, cMsgData, cSenderId });
+            }
+
+            if (missingSenderIds.size > 0) {
+                const missingDocs = await Promise.all(
+                    Array.from(missingSenderIds).map(async (sid) => {
+                        const sRef = db.collection('userProfiles').doc(sid);
+                        const sDoc = await t.get(sRef);
+                        return { sid, ref: sRef, doc: sDoc };
+                    })
+                );
+                for (const item of missingDocs) {
+                    senderDocCache.set(item.sid, {
+                        ref: item.ref,
+                        doc: item.doc,
+                        data: item.doc.exists ? (item.doc.data() || {}) : null,
+                    });
+                }
+            }
+
+            // Phase 2: All writes
+            const ringId = String(msgData.ringId);
+            const auraGain = calculateRingAuraGain(ringId);
+            acceptedAuraGain = auraGain;
+
+            const refundedRingsByUser = new Map();
+            const clearPendingForUser = new Set([uid, targetUserId]);
+
+            for (const entry of competingEntries) {
+                const cRingId = entry.cPropData?.ringId || entry.cMsgData?.ringId || null;
+                if (entry.cSenderId && cRingId) {
+                    const list = refundedRingsByUser.get(entry.cSenderId) || [];
+                    list.push(String(cRingId));
+                    refundedRingsByUser.set(entry.cSenderId, list);
+                    if (entry.cPropData?.senderId || entry.cMsgData?.senderId) {
+                        const senderCached = senderDocCache.get(entry.cSenderId);
+                        if (senderCached?.data?.pendingCpProposal?.proposalId === entry.candId) {
+                            clearPendingForUser.add(entry.cSenderId);
+                        }
+                    }
+                }
+                if (entry.cPropDoc?.exists) {
+                    t.update(entry.cPropRef, {
+                        status: 'rejected',
+                        resolvedAt: txNow,
+                        pendingExpiresAt: admin.firestore.FieldValue.delete(),
+                        pendingReceiverId: admin.firestore.FieldValue.delete(),
+                        pendingDmId: admin.firestore.FieldValue.delete(),
+                    });
+                }
+                if (entry.cMsgDoc?.exists) {
+                    t.update(entry.cMsgRef, { status: 'rejected', resolvedAt: txNow });
+                }
+                if (entry.cDmDoc?.exists) {
+                    t.update(entry.cDmRef, {
+                        lastMessageText: '💍 CP proposal cancelled (ring returned)',
+                        lastMessageSentAt: admin.firestore.FieldValue.serverTimestamp(),
+                        lastMessageSenderId: 'system',
+                    });
+                    const cancelSysRef = entry.cDmRef.collection('messages').doc();
+                    t.set(cancelSysRef, {
+                        senderId: 'system',
+                        text: 'Proposal was automatically cancelled because a player entered a CP. Ring has been returned.',
+                        type: 'text',
+                        sentAt: admin.firestore.FieldValue.serverTimestamp(),
+                    });
+                }
+            }
+
+            // Refund competing third-party senders
+            for (const [sid, ringsToReturn] of refundedRingsByUser.entries()) {
+                if (sid === uid || sid === targetUserId) continue;
+                const cached = senderDocCache.get(sid);
+                if (!cached?.doc?.exists) continue;
+                const existingOwned = Array.isArray(cached.data?.ownedRings) ? cached.data.ownedRings : [];
+                const updates = { ownedRings: [...existingOwned, ...ringsToReturn] };
+                if (clearPendingForUser.has(sid)) {
+                    updates.pendingCpProposal = admin.firestore.FieldValue.delete();
+                }
+                t.update(cached.ref, updates);
+            }
+
+            t.update(messageRef, {
+                status: 'accepted',
+                acceptedAt: txNow,
+                resolvedAt: txNow,
+                auraGained: auraGain,
+            });
+
+            if (proposalDoc.exists) {
+                t.update(proposalRef, {
+                    status: 'accepted',
+                    acceptedAt: txNow,
+                    resolvedAt: txNow,
+                    auraGained: auraGain,
+                    pendingExpiresAt: admin.firestore.FieldValue.delete(),
+                    pendingReceiverId: admin.firestore.FieldValue.delete(),
+                    pendingDmId: admin.firestore.FieldValue.delete(),
+                });
+            }
+
+            const myOwned = Array.isArray(myData.ownedRings) ? myData.ownedRings : [];
+            const partnerOwned = Array.isArray(partnerData.ownedRings) ? partnerData.ownedRings : [];
+            const myRefunds = refundedRingsByUser.get(uid) || [];
+            const partnerRefunds = refundedRingsByUser.get(targetUserId) || [];
+
+            const newMyOwned = [...myOwned, ...myRefunds, ringId];
+            const newPartnerOwned = [...partnerOwned, ...partnerRefunds, ringId];
+
+            // ONLY the ring-receiving player (uid) gains Aura (ringPrice / 5) + matching gift progression!
+            const receiverAuraUpdates = applyReceiverRingAuraWrites(t, {
+                db,
+                adminSdk: admin,
+                receiverRef: myRef,
+                receiverData: myData,
+                senderId: targetUserId,
+                senderData: partnerData,
+                ringId,
+                auraGain,
+                type: 'received_cp_ring',
+            });
+
+            // Create entry in couples collection
+            const coupleRef = db.collection('couples').doc(dmId);
+            t.set(coupleRef, {
+                id: dmId,
+                coupleId: dmId,
+                user1Id: uid,
+                user2Id: targetUserId,
+                user1: {
+                    id: uid,
+                    username: myData.username || 'User',
+                    photoURL: myData.photoURL || null,
+                    activeFrameId: myData.activeFrameId || null,
+                },
+                user2: {
+                    id: targetUserId,
+                    username: partnerData.username || 'User',
+                    photoURL: partnerData.photoURL || null,
+                    activeFrameId: partnerData.activeFrameId || null,
+                },
+                username: myData.username || 'User',
+                photoURL: myData.photoURL || null,
+                partnerData: {
+                    id: targetUserId,
+                    userId: targetUserId,
+                    username: partnerData.username || 'User',
+                    photoURL: partnerData.photoURL || null,
+                    activeFrameId: partnerData.activeFrameId || null,
+                },
+                cpLove: 0,
+                cpBlessing: 0,
+                cpLevel: 1,
+                cpRingId: ringId,
+                cpBackground: null,
+                marriedAt: admin.firestore.FieldValue.serverTimestamp(),
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+
+            t.update(myRef, {
+                coupleId: dmId,
+                cpPartner: targetUserId,
+                cpLevel: 1,
+                cpPoints: 0,
+                marriedAt: admin.firestore.FieldValue.serverTimestamp(),
+                cpLove: 0,
+                cpBlessing: 0,
+                cpBackground: null,
+                cpRingId: ringId,
+                ownedRings: newMyOwned,
+                cpLetter: admin.firestore.FieldValue.delete(),
+                pendingCpProposal: admin.firestore.FieldValue.delete(),
+                ...receiverAuraUpdates,
+            });
+
+            // Sender does NOT gain Aura
+            t.update(partnerRef, {
+                coupleId: dmId,
+                cpPartner: uid,
+                cpLevel: 1,
+                cpPoints: 0,
+                marriedAt: admin.firestore.FieldValue.serverTimestamp(),
+                cpLove: 0,
+                cpBlessing: 0,
+                cpBackground: null,
+                cpRingId: ringId,
+                ownedRings: newPartnerOwned,
+                cpLetter: admin.firestore.FieldValue.delete(),
+                pendingCpProposal: admin.firestore.FieldValue.delete(),
+            });
+
+            if (dmDoc.exists) {
+                t.update(dmRef, {
+                    lastMessageText: '💑 Became a CP!',
+                    lastMessageSentAt: admin.firestore.FieldValue.serverTimestamp(),
+                    lastMessageSenderId: 'system',
+                    [`unreadCounts.${targetUserId}`]: admin.firestore.FieldValue.increment(1),
+                });
+            }
+
             // Add system message
             const sysMsgRef = dmRef.collection('messages').doc();
             t.set(sysMsgRef, {
                 senderId: 'system',
-                text: 'Congratulations! You are now a CP!',
+                text: auraGain > 0
+                    ? `Congratulations! You are now a CP! (${myData.username || 'Receiver'} gained +${auraGain} Aura)`
+                    : 'Congratulations! You are now a CP!',
                 type: 'text',
-                sentAt: admin.firestore.FieldValue.serverTimestamp()
+                sentAt: admin.firestore.FieldValue.serverTimestamp(),
             });
         });
 
-        res.json({ success: true });
+        for (const [socketId, userInfo] of socketUserMap.entries()) {
+            if (userInfo && (userInfo.userId === targetUserId || userInfo.userId === uid)) {
+                const targetSocket = io.sockets.sockets.get(socketId);
+                if (targetSocket) targetSocket.emit("receive_message", { roomId: dmId });
+            }
+        }
+
+        res.json({ success: true, auraGained: acceptedAuraGain, coupleId: dmId });
     } catch (error) {
-        res.status(500).json({ error: error.message || 'Failed to accept proposal' });
+        if (error.message === 'PROPOSAL_EXPIRED') {
+            try {
+                await expireProposalByIds(db, admin, {
+                    proposalId: messageId,
+                    dmId,
+                    messageId,
+                    nowMs: Date.now(),
+                });
+            } catch (expErr) {
+                console.error('[CP Accept -> Expire Fallback] Error:', expErr.message);
+            }
+            return res.status(400).json({
+                error: 'This CP proposal has expired after 24 hours. The ring has been returned to the sender.',
+                expired: true,
+            });
+        }
+        const status = error.httpStatus || 500;
+        res.status(status).json({ error: error.message || 'Failed to accept proposal' });
     }
 });
 
 app.post('/api/cp/reject-proposal', async (req, res) => {
-    const { messageId, targetUserId } = req.body;
+    const messageId = typeof req.body?.messageId === 'string' ? req.body.messageId.trim() : '';
+    const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
     if (!messageId || !targetUserId) return res.status(400).json({ error: 'Missing parameters' });
 
     const authHeader = req.headers.authorization;
@@ -1066,47 +1751,167 @@ app.post('/api/cp/reject-proposal', async (req, res) => {
         return res.status(401).json({ error: 'Unauthorized' });
     }
 
+    if (targetUserId === uid) {
+        return res.status(400).json({ error: 'Invalid target user' });
+    }
+
     try {
         const dmId = [uid, targetUserId].sort().join('_');
         const dmRef = db.collection('directMessages').doc(dmId);
         const messageRef = dmRef.collection('messages').doc(messageId);
+        const proposalRef = db.collection('cpProposals').doc(messageId);
         const partnerRef = db.collection('userProfiles').doc(targetUserId); // The one who sent it
 
+        let finalStatus = 'rejected';
+
         await db.runTransaction(async (t) => {
-            const msgDoc = await t.get(messageRef);
-            if (!msgDoc.exists) throw new Error("Message not found");
-            const msgData = msgDoc.data();
-            
-            // Fix: read partnerDoc before doing any updates
-            const partnerDoc = await t.get(partnerRef);
-            
+            const [msgDoc, proposalDoc, dmDoc, partnerDoc] = await Promise.all([
+                t.get(messageRef),
+                t.get(proposalRef),
+                t.get(dmRef),
+                t.get(partnerRef),
+            ]);
+
+            if (!msgDoc.exists) throw createCpHttpError(404, "Message not found");
+            const msgData = msgDoc.data() || {};
+            const proposalData = proposalDoc.exists ? (proposalDoc.data() || {}) : null;
+
             if (msgData.type !== 'cp_proposal' || msgData.status !== 'pending') {
-                throw new Error("Invalid proposal state");
+                throw createCpHttpError(400, "Invalid proposal state");
+            }
+            if (msgData.senderId !== targetUserId || msgData.senderId === uid) {
+                throw createCpHttpError(403, "Only the proposal recipient can reject it.");
             }
 
-            t.update(messageRef, { status: 'rejected' });
-            
-            // Return ring
+            const txNow = Date.now();
+            const expiresAt = resolveProposalExpiresAt(msgData, proposalData);
+            const isExpired = Boolean(expiresAt && txNow >= expiresAt);
+            finalStatus = isExpired ? 'expired' : 'rejected';
+
+            t.update(messageRef, {
+                status: finalStatus,
+                resolvedAt: txNow,
+                ...(isExpired ? { expiredAt: txNow } : {}),
+            });
+
+            if (proposalDoc.exists) {
+                t.update(proposalRef, {
+                    status: finalStatus,
+                    resolvedAt: txNow,
+                    pendingExpiresAt: admin.firestore.FieldValue.delete(),
+                    pendingReceiverId: admin.firestore.FieldValue.delete(),
+                    pendingDmId: admin.firestore.FieldValue.delete(),
+                });
+            }
+
+            // Return ring to sender inventory; unlock sender; ZERO aura gained by anyone
             if (partnerDoc.exists) {
-                const partnerData = partnerDoc.data();
-                const ownedRings = partnerData.ownedRings || [];
-                t.update(partnerRef, { ownedRings: [...ownedRings, msgData.ringId] });
+                const partnerData = partnerDoc.data() || {};
+                const ownedRings = Array.isArray(partnerData.ownedRings) ? partnerData.ownedRings : [];
+                const senderUpdates = { ownedRings: [...ownedRings, String(msgData.ringId)] };
+                if (partnerData.pendingCpProposal?.proposalId === messageId) {
+                    senderUpdates.pendingCpProposal = admin.firestore.FieldValue.delete();
+                }
+                t.update(partnerRef, senderUpdates);
+            }
+
+            if (dmDoc.exists) {
+                t.update(dmRef, {
+                    lastMessageText: isExpired
+                        ? '⏰ CP proposal expired (ring returned)'
+                        : '💍 CP proposal rejected (ring returned)',
+                    lastMessageSentAt: admin.firestore.FieldValue.serverTimestamp(),
+                    lastMessageSenderId: 'system',
+                    [`unreadCounts.${targetUserId}`]: admin.firestore.FieldValue.increment(1),
+                });
             }
 
             const sysMsgRef = dmRef.collection('messages').doc();
             t.set(sysMsgRef, {
                 senderId: 'system',
-                text: 'Proposal was rejected. Ring has been returned.',
+                text: isExpired
+                    ? '⏰ CP proposal expired after 24 hours. Ring has been returned to the sender.'
+                    : 'Proposal was rejected. Ring has been returned.',
                 type: 'text',
-                sentAt: admin.firestore.FieldValue.serverTimestamp()
+                sentAt: admin.firestore.FieldValue.serverTimestamp(),
             });
         });
 
-        res.json({ success: true });
+        for (const [socketId, userInfo] of socketUserMap.entries()) {
+            if (userInfo && (userInfo.userId === targetUserId || userInfo.userId === uid)) {
+                const targetSocket = io.sockets.sockets.get(socketId);
+                if (targetSocket) targetSocket.emit("receive_message", { roomId: dmId });
+            }
+        }
+
+        res.json({ success: true, status: finalStatus });
     } catch (error) {
-        res.status(500).json({ error: error.message || 'Failed to reject proposal' });
+        const status = error.httpStatus || 500;
+        res.status(status).json({ error: error.message || 'Failed to reject proposal' });
     }
 });
+
+app.post('/api/cp/expire-proposal', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized' });
+
+    let uid;
+    try {
+        const decoded = await admin.auth().verifyIdToken(authHeader.split(' ')[1]);
+        uid = decoded.uid;
+    } catch (e) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const proposalId = typeof req.body?.proposalId === 'string' ? req.body.proposalId.trim() : '';
+    const messageId = typeof req.body?.messageId === 'string' ? req.body.messageId.trim() : proposalId;
+    let dmId = typeof req.body?.dmId === 'string' ? req.body.dmId.trim() : '';
+    const otherUserId = typeof req.body?.otherUserId === 'string' ? req.body.otherUserId.trim() : '';
+
+    if (!dmId && otherUserId && otherUserId !== uid) {
+        dmId = [uid, otherUserId].sort().join('_');
+    }
+
+    const resolvedProposalId = proposalId || messageId;
+    if (!resolvedProposalId && !dmId) {
+        return res.status(400).json({ error: 'Missing proposal identifiers' });
+    }
+
+    try {
+        let authorized = false;
+        const dmParts = dmId ? dmId.split('_') : [];
+        if (dmParts.length === 2 && dmParts.includes(uid)) {
+            authorized = true;
+        }
+        if (!authorized && resolvedProposalId) {
+            const propDoc = await db.collection('cpProposals').doc(resolvedProposalId).get();
+            if (propDoc.exists) {
+                const pData = propDoc.data() || {};
+                if (pData.senderId === uid || pData.receiverId === uid) {
+                    authorized = true;
+                    if (!dmId) dmId = pData.dmId;
+                }
+            }
+        }
+        if (!authorized) {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+
+        const outcome = await expireProposalByIds(db, admin, {
+            proposalId: resolvedProposalId,
+            dmId,
+            messageId: messageId || resolvedProposalId,
+            nowMs: Date.now(),
+        });
+
+        res.json({ success: true, ...outcome });
+    } catch (error) {
+        res.status(500).json({ error: error.message || 'Failed to expire proposal' });
+    }
+});
+
+const BREAKUP_COST_COINS = 10000;
+const MAX_CP_LETTER_LENGTH = 240;
 
 app.post('/api/cp/breakup', async (req, res) => {
     const authHeader = req.headers.authorization;
@@ -1122,19 +1927,28 @@ app.post('/api/cp/breakup', async (req, res) => {
 
     try {
         const userRef = db.collection('userProfiles').doc(uid);
+        let remainingCoins = 0;
 
         await db.runTransaction(async (t) => {
             const userDoc = await t.get(userRef);
-            if (!userDoc.exists) throw new Error("User not found");
-            const userData = userDoc.data();
+            if (!userDoc.exists) throw createCpHttpError(404, "User not found");
+            const userData = userDoc.data() || {};
 
-            if (!userData.cpPartner) throw new Error("You do not have a partner to break up with.");
+            if (!userData.cpPartner) throw createCpHttpError(400, "You do not have a partner to break up with.");
+
+            const currentCoins = Number(userData.coins) || 0;
+            if (currentCoins < BREAKUP_COST_COINS) {
+                throw createCpHttpError(400, "Not sufficient coins for breakup.");
+            }
 
             const partnerId = userData.cpPartner;
             const partnerRef = db.collection('userProfiles').doc(partnerId);
             const partnerDoc = await t.get(partnerRef);
 
+            remainingCoins = currentCoins - BREAKUP_COST_COINS;
+
             const updateFields = {
+                coupleId: admin.firestore.FieldValue.delete(),
                 cpPartner: admin.firestore.FieldValue.delete(),
                 cpLevel: admin.firestore.FieldValue.delete(),
                 cpPoints: admin.firestore.FieldValue.delete(),
@@ -1143,28 +1957,37 @@ app.post('/api/cp/breakup', async (req, res) => {
                 cpBlessing: admin.firestore.FieldValue.delete(),
                 cpBackground: admin.firestore.FieldValue.delete(),
                 cpRingId: admin.firestore.FieldValue.delete(),
+                cpLetter: admin.firestore.FieldValue.delete(),
             };
 
-            t.update(userRef, updateFields);
-            
+            t.update(userRef, {
+                ...updateFields,
+                coins: remainingCoins,
+            });
+
             if (partnerDoc.exists) {
                 t.update(partnerRef, updateFields);
             }
 
             const dmId = [uid, partnerId].sort().join('_');
+
+            // Delete from couples collection
+            t.delete(db.collection('couples').doc(dmId));
+
             const dmRef = db.collection('directMessages').doc(dmId);
             const sysMsgRef = dmRef.collection('messages').doc();
             t.set(sysMsgRef, {
                 senderId: 'system',
-                text: 'The CP relationship has been ended.',
+                text: `${userData.username || 'Partner'} ended the CP relationship.`,
                 type: 'text',
                 sentAt: admin.firestore.FieldValue.serverTimestamp()
             });
         });
 
-        res.json({ success: true });
+        res.json({ success: true, coinsDeducted: BREAKUP_COST_COINS, coins: remainingCoins });
     } catch (error) {
-        res.status(500).json({ error: error.message || 'Failed to process breakup' });
+        const status = error.httpStatus || 500;
+        res.status(status).json({ error: error.message || 'Failed to process breakup' });
     }
 });
 
@@ -1187,29 +2010,34 @@ app.post('/api/cp/switch-ring', async (req, res) => {
         const userRef = db.collection('userProfiles').doc(uid);
         await db.runTransaction(async (t) => {
             const doc = await t.get(userRef);
-            if (!doc.exists) throw new Error("User not found");
+            if (!doc.exists) throw createCpHttpError(404, "User not found");
             const data = doc.data();
             
-            if (!data.cpPartner) throw new Error("You are not in a CP");
+            if (!data.cpPartner) throw createCpHttpError(400, "You are not in a CP");
 
             const partnerRef = db.collection('userProfiles').doc(data.cpPartner);
             const partnerDoc = await t.get(partnerRef);
-            if (!partnerDoc.exists) throw new Error("Partner not found");
+            if (!partnerDoc.exists) throw createCpHttpError(404, "Partner not found");
             
             const myOwnedRings = data.ownedRings || [];
             const partnerOwnedRings = partnerDoc.data().ownedRings || [];
             
             if (!myOwnedRings.includes(String(ringId)) && !partnerOwnedRings.includes(String(ringId))) {
-                throw new Error("Neither you nor your partner own this ring.");
+                throw createCpHttpError(400, "Neither you nor your partner own this ring.");
             }
 
-            t.update(userRef, { cpRingId: ringId });
-            t.update(partnerRef, { cpRingId: ringId });
+            t.update(userRef, { cpRingId: String(ringId) });
+            t.update(partnerRef, { cpRingId: String(ringId) });
+
+            const coupleId = [uid, data.cpPartner].sort().join('_');
+            const coupleRef = db.collection('couples').doc(coupleId);
+            t.set(coupleRef, { cpRingId: String(ringId), updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
         });
 
         res.json({ success: true });
     } catch (error) {
-        res.status(500).json({ error: error.message || 'Failed to switch ring' });
+        const status = error.httpStatus || 500;
+        res.status(status).json({ error: error.message || 'Failed to switch ring' });
     }
 });
 
@@ -1232,19 +2060,74 @@ app.post('/api/cp/update-background', async (req, res) => {
         const userRef = db.collection('userProfiles').doc(uid);
         await db.runTransaction(async (t) => {
             const doc = await t.get(userRef);
-            if (!doc.exists) throw new Error("User not found");
+            if (!doc.exists) throw createCpHttpError(404, "User not found");
             const data = doc.data();
             
-            if (!data.cpPartner) throw new Error("You are not in a CP");
+            if (!data.cpPartner) throw createCpHttpError(400, "You are not in a CP");
 
             const partnerRef = db.collection('userProfiles').doc(data.cpPartner);
             t.update(userRef, { cpBackground: imageUrl });
             t.update(partnerRef, { cpBackground: imageUrl });
+
+            const coupleId = [uid, data.cpPartner].sort().join('_');
+            const coupleRef = db.collection('couples').doc(coupleId);
+            t.set(coupleRef, { cpBackground: imageUrl, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
         });
 
         res.json({ success: true });
     } catch (error) {
-        res.status(500).json({ error: error.message || 'Failed to update background' });
+        const status = error.httpStatus || 500;
+        res.status(status).json({ error: error.message || 'Failed to update background' });
+    }
+});
+
+app.post('/api/cp/update-letter', async (req, res) => {
+    const rawLetter = typeof req.body?.letter === 'string' ? req.body.letter : '';
+    const letter = rawLetter.trim();
+    if (!letter) {
+        return res.status(400).json({ error: 'Promise text cannot be empty.' });
+    }
+    if (letter.length > MAX_CP_LETTER_LENGTH) {
+        return res.status(400).json({ error: `Promise text must be ${MAX_CP_LETTER_LENGTH} characters or less.` });
+    }
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized' });
+
+    let uid;
+    try {
+        const decoded = await admin.auth().verifyIdToken(authHeader.split(' ')[1]);
+        uid = decoded.uid;
+    } catch (e) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    try {
+        const userRef = db.collection('userProfiles').doc(uid);
+        await db.runTransaction(async (t) => {
+            const doc = await t.get(userRef);
+            if (!doc.exists) throw createCpHttpError(404, "User not found");
+            const data = doc.data() || {};
+
+            if (!data.cpPartner) throw createCpHttpError(400, "You are not in a CP");
+
+            const partnerRef = db.collection('userProfiles').doc(data.cpPartner);
+            const partnerDoc = await t.get(partnerRef);
+
+            t.update(userRef, { cpLetter: letter });
+            if (partnerDoc.exists) {
+                t.update(partnerRef, { cpLetter: letter });
+            }
+
+            const coupleId = [uid, data.cpPartner].sort().join('_');
+            const coupleRef = db.collection('couples').doc(coupleId);
+            t.set(coupleRef, { cpLetter: letter, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        });
+
+        res.json({ success: true, letter });
+    } catch (error) {
+        const status = error.httpStatus || 500;
+        res.status(status).json({ error: error.message || 'Failed to update promise text' });
     }
 });
 
@@ -1757,35 +2640,19 @@ async function processSingleGiftTransaction(data, ioInstance) {
                     type: isCoupleGift ? 'love' : 'blessing',
                     timestamp: admin.firestore.FieldValue.serverTimestamp()
                 });
+
+                // Update the couples collection directly
+                const coupleRef = db.collection('couples').doc(coupleId);
+                const coupleUpdate = {
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                };
+                if (isCoupleGift) {
+                    coupleUpdate.cpLove = admin.firestore.FieldValue.increment(points);
+                } else {
+                    coupleUpdate.cpBlessing = admin.firestore.FieldValue.increment(points);
+                }
+                t.set(coupleRef, coupleUpdate, { merge: true });
             }
-
-            const globalGiftLogRef = db.collection("giftTransactions").doc();
-            t.set(globalGiftLogRef, {
-                senderId,
-                targetId,
-                roomId,
-                giftId: baseGiftId,
-                giftName: name,
-                pricePaid: price,
-                timestamp: admin.firestore.FieldValue.serverTimestamp()
-            });
-
-            if (!isPackageGift) {
-                const senderCoinLedgerRef = senderRef.collection("coinLedger").doc();
-                t.set(senderCoinLedgerRef, {
-                    amount: -price,
-                    type: 'sent_gift',
-                    giftName: name,
-                    targetUserId: targetId,
-                    timestamp: admin.firestore.FieldValue.serverTimestamp()
-                });
-            }
-
-            const receiverCoinLedgerRef = targetRef.collection("coinLedger").doc();
-            t.set(receiverCoinLedgerRef, { amount: coinsReceived, type: 'received_gift', giftName: name, senderUserId: senderId, timestamp: admin.firestore.FieldValue.serverTimestamp() });
-
-            const receiverAuraLedgerRef = targetRef.collection("auraLedger").doc();
-            t.set(receiverAuraLedgerRef, { amount: auraIncrease, type: 'received_gift', giftName: name, senderUserId: senderId, timestamp: admin.firestore.FieldValue.serverTimestamp() });
 
             const currentSenderCount = senderGiftLogDoc.exists ? (senderGiftLogDoc.data().count || 0) : 0;
             const newSenderCount = currentSenderCount + 1;
@@ -3585,6 +4452,8 @@ db.collectionGroup('messages').onSnapshot((snapshot) => {
             const pathParts = change.doc.ref.path.split('/');
             
             if (pathParts[0] === 'directMessages') {
+                if (!messageData.senderId || messageData.senderId === 'system') return;
+
                 const dmId = pathParts[1];
                 const participants = dmId.split('_'); 
                 
@@ -3624,6 +4493,8 @@ db.collectionGroup('messages').onSnapshot((snapshot) => {
                                 if (messageData.type === 'video') bodyText = '🎥 Sent a video';
                                 if (messageData.isViewOnce) bodyText = '🫣 Sent a view-once message';
                                 if (messageData.type === 'gift') bodyText = `🎁 Sent you a ${messageData.giftName}`;
+                                if (messageData.type === 'cp_proposal') bodyText = '💍 Sent you a CP Proposal';
+                                if (messageData.type === 'cp_ring_gift') bodyText = '💍 Sent you a CP Ring Gift';
 
                                 const payload = {
                                     token: receiverData.fcmToken,

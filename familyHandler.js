@@ -1,5 +1,6 @@
 // familyHandler.js — Family System Server Handler
 const admin = require('firebase-admin');
+const { recordDailyTaskProgress } = require('./dailyTaskHelper');
 
 // --- FAMILY LEVEL TABLE ---
 const FAMILY_LEVELS = [
@@ -369,12 +370,19 @@ function setupFamilyRoutes(app, db, adminSdk) {
             
             if (!familyId) return res.status(400).json({ error: 'You are not in a family' });
 
-            const callerRole = ROLE_HIERARCHY[callerData.familyRole] || 0;
+            const familyRef = db.collection('families').doc(familyId);
+            const familyDoc = await familyRef.get();
+            if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
+            const familyData = familyDoc.data();
+
+            const isCallerLeader = familyData.leaderId === uid || familyData.creatorId === uid;
+            const callerRealRole = await getMemberRealRole(familyRef, familyData, uid);
+            const callerRole = isCallerLeader ? 4 : (ROLE_HIERARCHY[callerRealRole] || ROLE_HIERARCHY[callerData.familyRole] || 0);
+
             if (callerRole < ROLE_HIERARCHY['admin']) {
                 return res.status(403).json({ error: 'Only admins and above can manage requests' });
             }
 
-            const familyRef = db.collection('families').doc(familyId);
             const requestRef = familyRef.collection('joinRequests').doc(targetUserId);
             const targetUserRef = db.collection('userProfiles').doc(targetUserId);
 
@@ -382,17 +390,19 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 const requestDoc = await t.get(requestRef);
                 if (!requestDoc.exists) throw new Error('Join request not found or already processed');
 
-                const familyDoc = await t.get(familyRef);
+                const freshFamilyDoc = await t.get(familyRef);
                 const targetUserDoc = await t.get(targetUserRef);
                 
                 if (action === 'accept') {
-                    const familyData = familyDoc.data();
+                    const freshFamilyData = freshFamilyDoc.data();
                     const targetUserData = targetUserDoc.data();
 
                     if (targetUserData.familyId) throw new Error('User is already in another family');
-                    if (familyData.memberCount >= familyData.maxMembers) throw new Error('Family is full');
+                    if (freshFamilyData.memberCount >= freshFamilyData.maxMembers) throw new Error('Family is full');
 
                     const now = adminSdk.firestore.FieldValue.serverTimestamp();
+                    const isFamilyLeader = freshFamilyData.leaderId === targetUserId || freshFamilyData.creatorId === targetUserId;
+                    const assignedRole = isFamilyLeader ? 'leader' : 'member';
 
                     t.update(familyRef, {
                         memberIds: adminSdk.firestore.FieldValue.arrayUnion(targetUserId),
@@ -407,13 +417,13 @@ function setupFamilyRoutes(app, db, adminSdk) {
                         goldDonation: 0,
                         activityDonation: 0,
                         joinedAt: now,
-                        role: 'member',
+                        role: assignedRole,
                     });
 
                     t.update(targetUserRef, {
                         familyId: familyId,
-                        familyRole: 'member',
-                        familyName: familyData.name,
+                        familyRole: assignedRole,
+                        familyName: freshFamilyData.name,
                         pendingJoinRequests: adminSdk.firestore.FieldValue.arrayRemove(familyId)
                     });
 
@@ -549,9 +559,9 @@ function setupFamilyRoutes(app, db, adminSdk) {
             if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
             const familyData = familyDoc.data();
 
-            // 1. ABSOLUTE LEADER PROTECTION: Leader cannot be kicked under any circumstance
-            if (familyData.leaderId === targetUserId) {
-                return res.status(403).json({ error: 'The family leader cannot be kicked under any circumstances.' });
+            // 1. ABSOLUTE LEADER PROTECTION: Leader and Creator cannot be kicked under any circumstance
+            if (familyData.leaderId === targetUserId || familyData.creatorId === targetUserId) {
+                return res.status(403).json({ error: 'The family leader/creator cannot be kicked under any circumstances.' });
             }
 
             // 2. Caller authentic role check
@@ -758,7 +768,9 @@ function setupFamilyRoutes(app, db, adminSdk) {
         try {
             const userDoc = await db.collection('userProfiles').doc(uid).get();
             if (!userDoc.exists) return res.status(404).json({ error: 'User not found' });
+            const userData = userDoc.data();
             const familyId = userData.familyId;
+            if (!familyId) return res.status(400).json({ error: 'Not in a family' });
             const familyRef = db.collection('families').doc(familyId);
             const familyDoc = await familyRef.get();
             if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
@@ -977,7 +989,9 @@ function setupFamilyRoutes(app, db, adminSdk) {
         try {
             const userDoc = await db.collection('userProfiles').doc(uid).get();
             if (!userDoc.exists) return res.status(404).json({ error: 'User not found' });
+            const userData = userDoc.data();
             const familyId = userData.familyId;
+            if (!familyId) return res.status(400).json({ error: 'Not in a family' });
             const familyRef = db.collection('families').doc(familyId);
             const familyDoc = await familyRef.get();
             if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
@@ -1113,16 +1127,6 @@ function setupFamilyRoutes(app, db, adminSdk) {
 
                 // Deduct coins
                 t.update(userRef, { coins: adminSdk.firestore.FieldValue.increment(-cost) });
-                
-                // Add to ledger
-                const ledgerRef = db.collection('coinLedger').doc();
-                t.set(ledgerRef, {
-                    userId: uid,
-                    amount: -cost,
-                    type: 'family_cheer',
-                    desc: `Cheered for family x${multiplier}`,
-                    timestamp: adminSdk.firestore.FieldValue.serverTimestamp()
-                });
 
                 t.update(familyRef, {
                     activeness: adminSdk.firestore.FieldValue.increment(activenessAmount),
@@ -1569,6 +1573,12 @@ function setupFamilyRoutes(app, db, adminSdk) {
 
             await batch.commit();
 
+            try {
+                await recordDailyTaskProgress(db, adminSdk, uid, 'gachaSpins', count, { maxCap: 1 });
+            } catch (taskErr) {
+                console.error('[DailyTasks] Gacha task progress error:', taskErr);
+            }
+
             return res.json({ success: true, rewards, isFree });
 
         } catch (error) {
@@ -1777,14 +1787,19 @@ function setupFamilyRoutes(app, db, adminSdk) {
             const callerData = callerDoc.data() || {};
             if (!callerData.familyId) return res.status(400).json({ error: 'Not in a family' });
 
-            const callerRoleStr = callerData.familyRole || 'member';
-            const callerRoleLevel = ROLE_HIERARCHY[callerRoleStr] || 1;
+            const familyId = callerData.familyId;
+            const familyRef = db.collection('families').doc(familyId);
+            const familyDoc = await familyRef.get();
+            if (!familyDoc.exists) return res.status(404).json({ error: 'Family not found' });
+            const familyData = familyDoc.data();
+
+            const isLeader = familyData.leaderId === uid || familyData.creatorId === uid;
+            const callerRealRole = await getMemberRealRole(familyRef, familyData, uid);
+            const callerRoleLevel = isLeader ? 4 : (ROLE_HIERARCHY[callerRealRole] || ROLE_HIERARCHY[callerData.familyRole] || 1);
 
             if (callerRoleLevel < ROLE_HIERARCHY['deputy']) {
                 return res.status(403).json({ error: 'Only leader or deputy can distribute chests' });
             }
-
-            const familyId = callerData.familyId;
 
             const targetUserDoc = await db.collection('userProfiles').doc(targetUid).get();
             const targetData = targetUserDoc.data() || {};
@@ -1845,16 +1860,6 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 }
 
                 t.update(db.collection('userProfiles').doc(targetUid), targetUpdates);
-
-                // Add to ledger for coins
-                const ledgerRef = db.collection('coinLedger').doc();
-                t.set(ledgerRef, {
-                    userId: targetUid,
-                    amount: bundle.coins,
-                    type: 'family_chest_reward',
-                    desc: `Received ${chestKey} reward from family`,
-                    timestamp: adminSdk.firestore.FieldValue.serverTimestamp()
-                });
 
                 // System news
                 const newsRef = familyRef.collection('news').doc();

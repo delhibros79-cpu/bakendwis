@@ -3,6 +3,8 @@
 // 40 Paylines, WILD, BONUS Free Spins
 // =============================================
 
+const { recordDailyTaskProgress } = require('./dailyTaskHelper');
+
 // --- SYMBOL DEFINITIONS ---
 const SYMBOLS = {
     WATERMELON: 'watermelon',
@@ -237,14 +239,29 @@ function registerSuperSlotHandlers(socket, db, admin) {
             return;
         }
 
+        // Verify socket identity
+        if (socket.user && socket.user.uid && socket.user.uid !== userId) {
+            socket.emit('super_slot_error', { message: 'Unauthorized.' });
+            return;
+        }
+        if (socket.userId && socket.userId !== userId) {
+            socket.emit('super_slot_error', { message: 'Unauthorized.' });
+            return;
+        }
+        if (!socket.userId) {
+            socket.userId = userId;
+        }
+
         const totalBet = betPerLine * 40; // 40 paylines
 
         try {
             const userRef = db.collection('userProfiles').doc(userId);
             
             // Check if player has free spins
-            const freeSpins = userFreeSpins[userId] || 0;
+            const freeSpinData = userFreeSpins[userId];
+            const freeSpins = freeSpinData ? (typeof freeSpinData === 'object' ? freeSpinData.count : freeSpinData) : 0;
             const isFreeSpinRound = freeSpins > 0;
+            let effectiveBetPerLine = betPerLine;
             
             if (!isFreeSpinRound) {
                 // Deduct bet in a transaction
@@ -264,23 +281,29 @@ function registerSuperSlotHandlers(socket, db, admin) {
                     });
                 });
             } else {
-                // Using free spin — decrement counter
-                userFreeSpins[userId] = freeSpins - 1;
-                if (userFreeSpins[userId] <= 0) delete userFreeSpins[userId];
+                // Using free spin — lock to the betPerLine from the round that won the free spins
+                effectiveBetPerLine = (typeof freeSpinData === 'object' && freeSpinData.betPerLine) ? freeSpinData.betPerLine : betPerLine;
+                const newCount = freeSpins - 1;
+                if (newCount <= 0) {
+                    delete userFreeSpins[userId];
+                } else {
+                    userFreeSpins[userId] = { count: newCount, betPerLine: effectiveBetPerLine };
+                }
             }
 
             // Generate reel result
             const grid = spinReels();
             
-            // Evaluate wins across all 40 paylines
-            const { wins, totalWin } = evaluateAllPaylines(grid, betPerLine);
+            // Evaluate wins across all 40 paylines using locked-in betPerLine
+            const { wins, totalWin } = evaluateAllPaylines(grid, effectiveBetPerLine);
             
             // Check for bonus (free spin) symbols — scatter anywhere
             const bonusCount = countBonusSymbols(grid);
             let freeSpinsAwarded = 0;
             if (bonusCount >= 3) {
                 freeSpinsAwarded = FREE_SPIN_AWARDS[Math.min(bonusCount, 5)] || 0;
-                userFreeSpins[userId] = (userFreeSpins[userId] || 0) + freeSpinsAwarded;
+                const existingCount = userFreeSpins[userId] ? (typeof userFreeSpins[userId] === 'object' ? userFreeSpins[userId].count : userFreeSpins[userId]) : 0;
+                userFreeSpins[userId] = { count: existingCount + freeSpinsAwarded, betPerLine: effectiveBetPerLine };
             }
 
             // Pay out winnings
@@ -288,11 +311,11 @@ function registerSuperSlotHandlers(socket, db, admin) {
                 await userRef.update({
                     coins: admin.firestore.FieldValue.increment(totalWin)
                 });
-                console.log(`[SuperSlot] User ${userId} won ${totalWin} coins (bet: ${totalBet})`);
+                console.log(`[SuperSlot] User ${userId} won ${totalWin} coins (bet: ${isFreeSpinRound ? 0 : totalBet})`);
             }
 
             // Get remaining free spins
-            const remainingFreeSpins = userFreeSpins[userId] || 0;
+            const remainingFreeSpins = userFreeSpins[userId] ? (typeof userFreeSpins[userId] === 'object' ? userFreeSpins[userId].count : userFreeSpins[userId]) : 0;
 
             // Send result to client
             socket.emit('super_slot_result', {
@@ -306,6 +329,9 @@ function registerSuperSlotHandlers(socket, db, admin) {
                 bonusCount: bonusCount,
             });
 
+            recordDailyTaskProgress(db, admin, userId, 'superSlotGames', 1, { maxCap: 1 })
+                .catch(err => console.error('[DailyTasks] Super Slot task progress error:', err));
+
         } catch (e) {
             console.error(`[SuperSlot] Error for user ${userId}:`, e);
             socket.emit('super_slot_error', { message: e.message });
@@ -315,8 +341,9 @@ function registerSuperSlotHandlers(socket, db, admin) {
     // Get current free spin count
     socket.on('get_super_slot_state', (data) => {
         const { userId } = data || {};
+        const count = userFreeSpins[userId] ? (typeof userFreeSpins[userId] === 'object' ? userFreeSpins[userId].count : userFreeSpins[userId]) : 0;
         socket.emit('super_slot_state', {
-            remainingFreeSpins: userFreeSpins[userId] || 0,
+            remainingFreeSpins: count,
         });
     });
 }

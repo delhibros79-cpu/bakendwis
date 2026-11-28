@@ -1,6 +1,8 @@
 const admin = require("firebase-admin");
 const wordBank = require("./word-bank");
 const { _updatePlayerStatsOnGameEnd, calculateVoteResult, createOrderedTurnList } = require("./utils/gameHelpers");
+const { recordDailyTaskProgressForUsers } = require("./dailyTaskHelper");
+const { isBot } = require("./botManager");
 
 async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db, io) {
     if (!before || !after) return null;
@@ -362,6 +364,15 @@ async function runGameOrchestrator(before, after, gameRef, sessionId, gameId, db
     if (after.status.startsWith('result_') && before.status !== after.status) {
         if (after.status === 'result_spy_caught' || after.status === 'result_spy_wins') {
             await _updatePlayerStatsOnGameEnd(after, gameId);
+            try {
+                const participants = Array.isArray(after.participants) ? after.participants : [];
+                const humanIds = participants.filter(id => id && !isBot(id) && !String(id).startsWith('bot_'));
+                if (humanIds.length > 0) {
+                    await recordDailyTaskProgressForUsers(db, admin, humanIds, 'whoIsSpyGames', 1);
+                }
+            } catch (taskErr) {
+                console.error('[DailyTasks] Who Is Spy task progress error:', taskErr);
+            }
             
             if (after.status === 'result_spy_caught') {
                  const spyId = after.gameData?.spyId;

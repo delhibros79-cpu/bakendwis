@@ -1,3 +1,5 @@
+const { recordDailyTaskProgress } = require('./dailyTaskHelper');
+
 const SLICES = [
     { id: 1, type: 'watermelon', label: '🍉', color: '#ffb347', angle: 0 },
     { id: 2, type: 'mango', label: '🥭', color: '#ffcc5c', angle: 40 },
@@ -58,41 +60,33 @@ function startGreedyGameLoop(io, db, admin) {
 }
 
 function pickWinningSlice(currentBets) {
-    let newPlayerBet = null;
     let totalBetPool = 0;
     const payouts = { 'watermelon': 0, 'mango': 0, '77': 0 };
 
     for (const bet of currentBets) {
         totalBetPool += bet.amount;
-        payouts[bet.type] += (bet.type === '77' ? bet.amount * 8 : bet.amount * 2);
-        
-        // Check for Beginner's Luck
-        if (bet.isNewPlayer && bet.amount <= 1000) {
-            newPlayerBet = bet.type;
+        if (payouts[bet.type] !== undefined) {
+            payouts[bet.type] += (bet.type === '77' ? bet.amount * 8 : bet.amount * 2);
         }
     }
 
-    // Rule 1: Beginner's Luck (force win)
     let chosenType = null;
-    if (newPlayerBet) {
-        chosenType = newPlayerBet;
-    } 
-    // Rule 2: Rigged for Profit (If high stakes, pick lowest payout)
-    else if (totalBetPool > 5000) {
-        let lowestPayoutType = 'watermelon';
+
+    // Rule 1: High Stakes / House Edge Protection (If high stakes, pick randomly among lowest payouts)
+    if (totalBetPool > 5000) {
         let lowestAmount = Infinity;
+        const types = ['watermelon', 'mango', '77'];
         
-        for (const type of ['watermelon', 'mango', '77']) {
+        for (const type of types) {
             if (payouts[type] < lowestAmount) {
                 lowestAmount = payouts[type];
-                lowestPayoutType = type;
             }
         }
         
-        // If they all pay out less than total bet pool, maybe be nice. But default to lowest.
-        chosenType = lowestPayoutType;
+        const tiedLowestTypes = types.filter(type => payouts[type] === lowestAmount);
+        chosenType = tiedLowestTypes[Math.floor(Math.random() * tiedLowestTypes.length)];
     } 
-    // Rule 3: Weighted Math (Normal Play)
+    // Rule 2: Weighted Math (Normal Play)
     else {
         const rand = Math.random();
         if (rand < 0.46) chosenType = 'watermelon';
@@ -153,7 +147,28 @@ function registerGreedyGameHandlers(socket, db, admin) {
             return;
         }
         
-        if (!userId || !type || !amount || amount <= 0) return;
+        if (!userId || !type || typeof amount !== 'number' || isNaN(amount) || amount <= 0 || !Number.isInteger(amount)) {
+            socket.emit('greedy_bet_error', { message: 'Invalid bet parameters.' });
+            return;
+        }
+
+        if (!['watermelon', 'mango', '77'].includes(type)) {
+            socket.emit('greedy_bet_error', { message: 'Invalid bet type!' });
+            return;
+        }
+
+        // Verify socket identity
+        if (socket.user && socket.user.uid && socket.user.uid !== userId) {
+            socket.emit('greedy_bet_error', { message: 'Unauthorized bet attempt.' });
+            return;
+        }
+        if (socket.userId && socket.userId !== userId) {
+            socket.emit('greedy_bet_error', { message: 'Unauthorized bet attempt.' });
+            return;
+        }
+        if (!socket.userId) {
+            socket.userId = userId;
+        }
         
         try {
             const userRef = db.collection('userProfiles').doc(userId);
@@ -186,7 +201,10 @@ function registerGreedyGameHandlers(socket, db, admin) {
             roundBets.push({ userId, type, amount, isNewPlayer });
             
             // Send success acknowledgement to THIS specific user only
-            socket.emit('greedy_bet_success', { type, amount }); 
+            socket.emit('greedy_bet_success', { type, amount });
+
+            recordDailyTaskProgress(db, admin, userId, 'greedyGames', 1, { maxCap: 1 })
+                .catch(err => console.error('[DailyTasks] Greedy task progress error:', err));
             
         } catch (e) {
             console.error(`[GreedyGame] Error placing bet for user ${userId}:`, e);

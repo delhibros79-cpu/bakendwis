@@ -1,3 +1,5 @@
+const { onVoiceUserEnter, onVoiceUserHeartbeat, onVoiceUserExit } = require('./dailyTaskHelper');
+
 // A completely in-memory map to hold our 5-minute countdowns (Zero Firebase Reads!)
 const voiceDisconnectTimers = new Map();
 
@@ -20,6 +22,9 @@ async function getRoomState(roomId, db) {
     if (!doc.exists) return null;
     const data = doc.data();
     data.needsSync = false;
+    if (data.playerCount === undefined || data.playerCount === null || data.playerCount < 0) {
+        data.playerCount = Math.max(0, (data.playerUserIds || []).length);
+    }
     activeRoomRAM.set(roomId, data);
     return data;
 }
@@ -76,7 +81,7 @@ function purgeGhostsFromRAM(roomId, voicePresence) {
     // Purge all ghosts from RAM
     for (const ghostId of ghostUserIds) {
         room.playerUserIds = room.playerUserIds.filter(id => id !== ghostId);
-        if (room.playerCount > 0) room.playerCount -= 1;
+        room.playerCount = Math.max(0, (room.playerUserIds || []).length);
         if (room.selfMutedUserIds) {
             room.selfMutedUserIds = room.selfMutedUserIds.filter(id => id !== ghostId);
         }
@@ -127,6 +132,8 @@ async function cleanupUserFromRoom(userId, roomId, io, db, admin, voicePresence,
         return;
     }
 
+    onVoiceUserExit(db, admin, userId, null).catch(() => {});
+
     let seatToClear = null;
 
     // --- STEP 1: Clean the in-memory RAM state FIRST ---
@@ -135,11 +142,8 @@ async function cleanupUserFromRoom(userId, roomId, io, db, admin, voicePresence,
     const ramRoom = activeRoomRAM.get(roomId);
     if (ramRoom) {
         if (ramRoom.playerUserIds) {
-            const wasInRoom = ramRoom.playerUserIds.includes(userId);
             ramRoom.playerUserIds = ramRoom.playerUserIds.filter(id => id !== userId);
-            if (wasInRoom && ramRoom.playerCount > 0) {
-                ramRoom.playerCount -= 1;
-            }
+            ramRoom.playerCount = Math.max(0, ramRoom.playerUserIds.length);
         }
         if (ramRoom.selfMutedUserIds) {
             ramRoom.selfMutedUserIds = ramRoom.selfMutedUserIds.filter(id => id !== userId);
@@ -168,10 +172,11 @@ async function cleanupUserFromRoom(userId, roomId, io, db, admin, voicePresence,
             // Skip if user is not even in Firestore
             if (!dbPlayerUserIds.includes(userId)) return;
 
+            const remainingPlayers = dbPlayerUserIds.filter(id => id !== userId);
             const updates = {
                 playerUserIds: admin.firestore.FieldValue.arrayRemove(userId),
                 selfMutedUserIds: admin.firestore.FieldValue.arrayRemove(userId),
-                playerCount: admin.firestore.FieldValue.increment(-1)
+                playerCount: Math.max(0, remainingPlayers.length)
             };
 
             const firestoreSeat = Object.keys(currentPlayers).find(key => currentPlayers[key]?.id === userId);
@@ -262,14 +267,6 @@ async function calculateRedPacketResults(packetId, io, db, admin, roomService) {
         for (const [uid, reward] of Object.entries(rewards)) {
             const userRef = db.collection('userProfiles').doc(uid);
             batch.update(userRef, { coins: admin.firestore.FieldValue.increment(reward) });
-
-            const ledgerRef = userRef.collection('coinLedger').doc();
-            batch.set(ledgerRef, {
-                amount: reward,
-                type: 'looted_red_packet',
-                packetId: packetId,
-                timestamp: admin.firestore.FieldValue.serverTimestamp()
-            });
         }
         await batch.commit();
 
@@ -567,14 +564,6 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                 if (currentCoins < amount) throw new Error("Insufficient coins in DB");
 
                 t.update(userRef, { coins: currentCoins - amount });
-
-                const ledgerRef = userRef.collection("coinLedger").doc();
-                t.set(ledgerRef, {
-                    amount: -amount,
-                    type: 'sent_red_packet',
-                    roomId: roomId,
-                    timestamp: admin.firestore.FieldValue.serverTimestamp()
-                });
             });
 
             console.log(`✅ Coins deducted. Starting Red Packet for ${senderName}`);
@@ -766,17 +755,27 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
             voicePresence.delete(socket.id);
         }
 
+        if (socketUserMap) socketUserMap.delete(socket.id);
+
         // Clean exit: remove heartbeat so sweep doesn't double-clean
         voiceHeartbeats.delete(userId);
+        onVoiceUserExit(db, admin, userId, socket.id).catch(err => console.error('[DailyTasks] Voice exit error:', err));
+
+        if (voiceDisconnectTimers.has(userId)) {
+            clearTimeout(voiceDisconnectTimers.get(userId));
+            voiceDisconnectTimers.delete(userId);
+        }
 
         try {
             const room = await getRoomState(roomId, db);
             if (!room) return;
 
+            let clearedSeat = null;
             if (room.playerUserIds) {
-                const wasInRoom = room.playerUserIds.includes(userId);
                 room.playerUserIds = room.playerUserIds.filter(id => id !== userId);
-                if (wasInRoom && room.playerCount > 0) room.playerCount -= 1;
+                room.playerCount = Math.max(0, room.playerUserIds.length);
+            } else {
+                room.playerCount = 0;
             }
             if (room.selfMutedUserIds) {
                 room.selfMutedUserIds = room.selfMutedUserIds.filter(id => id !== userId);
@@ -785,17 +784,44 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
             if (room.players) {
                 const foundSeat = Object.keys(room.players).find(key => room.players[key]?.id === userId);
                 if (foundSeat !== undefined) {
+                    clearedSeat = parseInt(foundSeat);
                     delete room.players[foundSeat];
                 } else if (seatIndex !== null && seatIndex !== undefined) {
+                    clearedSeat = parseInt(seatIndex);
                     delete room.players[seatIndex];
                 }
             }
 
             room.needsSync = true;
-            io.to(roomId).emit("voice_room_update", { type: 'EXIT', roomId, seatIndex, userId, playerUserIds: room.playerUserIds || [], playerCount: room.playerCount || (room.playerUserIds || []).length });
+            io.to(roomId).emit("voice_room_update", { 
+                type: 'EXIT', 
+                roomId, 
+                seatIndex: clearedSeat, 
+                userId, 
+                playerUserIds: room.playerUserIds || [], 
+                playerCount: room.playerCount || 0 
+            });
 
+            // ⚡ Persist to Firestore immediately so lobby player count updates without 15s delay
+            const firestoreExitUpdates = {
+                playerUserIds: room.playerUserIds || [],
+                playerCount: room.playerCount || 0,
+                lastActiveTimestamp: admin.firestore.FieldValue.serverTimestamp()
+            };
+            if (clearedSeat !== null && !isNaN(clearedSeat)) {
+                firestoreExitUpdates[`players.${clearedSeat}`] = admin.firestore.FieldValue.delete();
+            }
+            try {
+                await db.collection("voiceSessions").doc(roomId).update(firestoreExitUpdates);
+            } catch (e) {
+                console.error("Firestore exit sync error:", e);
+            }
+
+            // ⚡ LiveKit SFU teardown: remove participant immediately so re-entering does not cause duplicate identity
             if (roomService) {
-                try { await roomService.removeParticipant(roomId, userId); } catch (e) { }
+                try {
+                    await roomService.removeParticipant(roomId, userId);
+                } catch (e) {}
             }
 
             // Process time exp in the background AFTER RAM cleanup is finished and EXIT is emitted
@@ -834,9 +860,8 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
 
             let targetSeat = null;
             if (room.playerUserIds) {
-                const wasInRoom = room.playerUserIds.includes(targetUserId);
                 room.playerUserIds = room.playerUserIds.filter(id => id !== targetUserId);
-                if (wasInRoom && room.playerCount > 0) room.playerCount -= 1;
+                room.playerCount = Math.max(0, room.playerUserIds.length);
             }
             if (room.selfMutedUserIds) {
                 room.selfMutedUserIds = room.selfMutedUserIds.filter(id => id !== targetUserId);
@@ -855,6 +880,18 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
 
             room.needsSync = true;
             io.to(roomId).emit("voice_room_update", { type: 'KICK', roomId, seatIndex: targetSeat, userId: targetUserId, playerUserIds: room.playerUserIds || [], playerCount: room.playerCount || (room.playerUserIds || []).length });
+            onVoiceUserExit(db, admin, targetUserId, null).catch(() => {});
+
+            // Persist to Firestore immediately
+            const firestoreKickUpdates = {
+                playerUserIds: room.playerUserIds || [],
+                playerCount: room.playerCount || 0,
+                lastActiveTimestamp: admin.firestore.FieldValue.serverTimestamp()
+            };
+            if (targetSeat !== null) {
+                firestoreKickUpdates[`players.${targetSeat}`] = admin.firestore.FieldValue.delete();
+            }
+            db.collection("voiceSessions").doc(roomId).update(firestoreKickUpdates).catch(e => console.error("Firestore kick sync error:", e));
 
             if (roomService) {
                 try { await roomService.removeParticipant(roomId, targetUserId); }
@@ -865,12 +902,26 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
 
     socket.on("voice_action_join_room", async (data) => {
         const { roomId, userId, password, isInvite, isReconnect, autoSeat } = data;
+        if (!roomId || !userId) return;
+        if (socket.user && socket.user.uid && socket.user.uid !== userId) return;
         let autoSeatIndex = null;
         let isNewlyJoined = false;
 
         try {
             const room = await getRoomState(roomId, db);
             if (!room) return;
+
+            // Refresh lock and password state from Firestore in case host locked room from an older client version
+            try {
+                const freshDoc = await db.collection("voiceSessions").doc(roomId).get();
+                if (freshDoc.exists) {
+                    const fData = freshDoc.data();
+                    room.isLocked = !!fData.isLocked;
+                    room.password = fData.password || null;
+                }
+            } catch (e) {
+                console.warn("[voiceRoomHandler] Firestore lock check warning:", e.message);
+            }
 
             if (room.kickedUsers && room.kickedUsers[userId]) {
                 const kickedTime = room.kickedUsers[userId];
@@ -885,9 +936,10 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
             if (room.isLocked) {
                 const isHost = room.hostUserId === userId;
                 const isAdmin = (room.adminUserIds || []).includes(userId);
+                const passwordMatches = room.password != null && password != null && String(room.password).trim() === String(password).trim();
                 const isAlreadyInRoom = (room.playerUserIds || []).includes(userId);
-                if (!isHost && !isAdmin && !isAlreadyInRoom && !isInvite && room.password !== password) {
-                    socket.emit('voice_room_update', { type: 'ERROR', message: 'Invalid password' });
+                if (!isHost && !isAdmin && !isInvite && !isReconnect && !isAlreadyInRoom && !passwordMatches) {
+                    socket.emit('voice_room_update', { type: 'ERROR', roomId, message: 'Invalid password' });
                     return; // Reject connection
                 }
             }
@@ -898,10 +950,10 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
             if (!room.playerUserIds) room.playerUserIds = [];
             if (!room.playerUserIds.includes(userId)) {
                 room.playerUserIds.push(userId);
-                room.playerCount = (room.playerUserIds.length);
                 room.needsSync = true;
                 isNewlyJoined = true; // Mark as a brand new entry for the UI broadcast
             }
+            room.playerCount = Math.max(0, room.playerUserIds.length);
             if (room.selfMutedUserIds) {
                 room.selfMutedUserIds = room.selfMutedUserIds.filter(id => id !== userId);
             }
@@ -934,7 +986,7 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                 }
             }
 
-            // 🔥 INSTANT UI UNBLOCK
+            // 🔥 INSTANT UI UNBLOCK FOR JOINING CLIENT
             socket.emit("voice_room_update", {
                 type: 'FULL_SYNC',
                 roomId: roomId,
@@ -943,7 +995,26 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                 room: { id: roomId, ...room }
             });
 
-            // ⚡ FAST PATH JOIN_ROOM
+            // Join socket room and establish presence
+            socket.join(roomId);
+            if (userId) {
+                socket.userId = userId;
+                socketUserMap.set(socket.id, { userId, roomId });
+            }
+
+            if (voicePresence) {
+                voicePresence.set(socket.id, { roomId, userId, joinTime: Date.now() });
+            }
+
+            voiceHeartbeats.set(userId, { roomId, lastBeat: Date.now() });
+            onVoiceUserEnter(db, admin, userId, socket.id, roomId);
+
+            if (voiceDisconnectTimers.has(userId)) {
+                clearTimeout(voiceDisconnectTimers.get(userId));
+                voiceDisconnectTimers.delete(userId);
+            }
+
+            // ⚡ FAST PATH JOIN_ROOM: Notify all players in the room immediately
             io.to(roomId).emit("voice_room_update", {
                 type: 'JOIN_ROOM',
                 roomId,
@@ -953,26 +1024,16 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                 playerCount: room.playerCount || (room.playerUserIds || []).length
             });
 
+            // Immediately persist playerUserIds to Firestore so external snapshots don't wipe newly joined user
+            db.collection("voiceSessions").doc(roomId).update({
+                playerUserIds: room.playerUserIds,
+                playerCount: room.playerCount,
+                lastActiveTimestamp: admin.firestore.FieldValue.serverTimestamp()
+            }).catch(e => console.error("Firestore playerUserIds sync error:", e));
+
         } catch (e) {
             console.error("Error checking room lock:", e);
             return;
-        }
-
-        socket.join(roomId);
-        if (userId) {
-            socket.userId = userId;
-            socketUserMap.set(socket.id, { userId, roomId });
-        }
-
-        if (voicePresence) {
-            voicePresence.set(socket.id, { roomId, userId, joinTime: Date.now() });
-        }
-
-        voiceHeartbeats.set(userId, { roomId, lastBeat: Date.now() });
-
-        if (voiceDisconnectTimers.has(userId)) {
-            clearTimeout(voiceDisconnectTimers.get(userId));
-            voiceDisconnectTimers.delete(userId);
         }
 
         (async () => {
@@ -995,23 +1056,20 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                     room.needsSync = true;
                 }
 
-                // ⚡ Broadcast JOIN_ROOM for the UI entrance effect ONLY if they actually newly joined
-                if (isNewlyJoined) {
-                    const joinPayload = {
-                        type: 'JOIN_ROOM',
-                        roomId,
-                        userId,
-                        isVip: (uData.isVip === true || uData.isVip === "true") ? true : false,
-                        vipLevel: Number(uData.vipLevel) || 0,
-                        username: uData.username || "User",
-                        confirmedPlayers: room.players || {},
-                        playerUserIds: room.playerUserIds || [],
-                        playerCount: room.playerCount || (room.playerUserIds || []).length
-                    };
-                    console.log(`[VIP-DEBUG] Broadcasting UI JOIN_ROOM:`, JSON.stringify(joinPayload));
-                    io.to(roomId).emit("voice_room_update", joinPayload);
-                }
-
+                // ⚡ Broadcast rich JOIN_ROOM to all players with username and VIP info
+                const joinPayload = {
+                    type: 'JOIN_ROOM',
+                    roomId,
+                    userId,
+                    isVip: (uData.isVip === true || uData.isVip === "true") ? true : false,
+                    vipLevel: Number(uData.vipLevel) || 0,
+                    username: uData.username || "User",
+                    confirmedPlayers: room.players || {},
+                    playerUserIds: room.playerUserIds || [],
+                    playerCount: room.playerCount || (room.playerUserIds || []).length
+                };
+                console.log(`[VIP-DEBUG] Broadcasting UI JOIN_ROOM:`, JSON.stringify(joinPayload));
+                io.to(roomId).emit("voice_room_update", joinPayload);
 
                 // --- RED PACKET SYNC FOR LATE JOINERS ---
                 for (const [packetId, packet] of activeRedPackets.entries()) {
@@ -1028,6 +1086,45 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
                 }
             } catch (err) { console.error("Voice Join Room (secondary) failed:", err); }
         })();
+    });
+
+    // 🔒 REAL-TIME ROOM LOCK UPDATE HANDLER
+    socket.on("voice_action_set_room_lock", async (data) => {
+        const { roomId, isLocked, password } = data;
+        try {
+            const room = await getRoomState(roomId, db);
+            if (!room) return;
+
+            const isHost = verifyVoiceSocketIdentity(room.hostUserId);
+            const requesterId = (socket.user && socket.user.uid) || socket.userId;
+            const isAdmin = room.adminUserIds && room.adminUserIds.includes(requesterId);
+
+            if (!isHost && !isAdmin) {
+                console.error(`Blocked unauthorized voice_action_set_room_lock attempt by ${requesterId}`);
+                return;
+            }
+
+            room.isLocked = !!isLocked;
+            room.password = isLocked ? String(password || '') : null;
+            room.needsSync = true;
+
+            io.to(roomId).emit("voice_room_update", {
+                type: 'ROOM_LOCK_UPDATE',
+                roomId,
+                isLocked: room.isLocked
+            });
+
+            // Immediately persist to Firestore
+            db.collection("voiceSessions").doc(roomId).update({
+                isLocked: room.isLocked,
+                password: room.password,
+                lastActiveTimestamp: admin.firestore.FieldValue.serverTimestamp()
+            }).catch(e => console.error("Firestore lock sync error:", e));
+
+            console.log(`🔒 [Room Lock] Room ${roomId} lock updated: isLocked=${room.isLocked}`);
+        } catch (err) {
+            console.error("voice_action_set_room_lock failed:", err);
+        }
     });
 
 
@@ -1279,8 +1376,11 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
         const { roomId, userId } = data || {};
         if (!roomId || !userId) return;
         // Only accept heartbeat from the authenticated socket owner
-        if (socket.user && socket.user.uid && socket.user.uid !== userId) return;
+        if ((socket.user && socket.user.uid && socket.user.uid !== userId) || (socket.userId && socket.userId !== userId)) return;
+        const isInRoom = socket.rooms.has(roomId) || (voicePresence && voicePresence.get(socket.id)?.roomId === roomId);
+        if (!isInRoom) return;
         voiceHeartbeats.set(userId, { roomId, lastBeat: Date.now() });
+        onVoiceUserHeartbeat(db, admin, userId, socket.id, roomId).catch(() => {});
     });
 
     socket.on("disconnect", async () => {
@@ -1297,6 +1397,7 @@ function registerVoiceRoomHandlers(io, socket, db, admin, voicePresence, process
 
             // Remove heartbeat entry — the disconnect timer will handle cleanup
             voiceHeartbeats.delete(userId);
+            onVoiceUserExit(db, admin, userId, socket.id).catch(() => {});
 
             if (voiceDisconnectTimers.has(userId)) {
                 clearTimeout(voiceDisconnectTimers.get(userId));
@@ -1337,9 +1438,7 @@ function startHeartbeatSweep(io, db, admin, voicePresence, roomService) {
     (async () => {
         try {
             console.log('🧹 [Startup] Cleaning stale voice sessions from previous server run...');
-            const snapshot = await db.collection('voiceSessions')
-                .where('playerCount', '>', 0)
-                .get();
+            const snapshot = await db.collection('voiceSessions').get();
             
             if (snapshot.empty) {
                 console.log('🧹 [Startup] No stale sessions found.');
@@ -1349,13 +1448,20 @@ function startHeartbeatSweep(io, db, admin, voicePresence, roomService) {
             const batch = db.batch();
             let cleanedCount = 0;
             snapshot.forEach(doc => {
-                batch.update(doc.ref, {
-                    playerUserIds: [],
-                    players: {},
-                    playerCount: 0,
-                    selfMutedUserIds: []
-                });
-                cleanedCount++;
+                const data = doc.data();
+                const pCount = data.playerCount;
+                const pUserIds = data.playerUserIds || [];
+                const pMap = data.players || {};
+
+                if (pCount !== 0 || pUserIds.length > 0 || Object.keys(pMap).length > 0) {
+                    batch.update(doc.ref, {
+                        playerUserIds: [],
+                        players: {},
+                        playerCount: 0,
+                        selfMutedUserIds: []
+                    });
+                    cleanedCount++;
+                }
             });
 
             if (cleanedCount > 0) {

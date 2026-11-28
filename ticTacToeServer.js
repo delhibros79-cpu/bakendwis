@@ -1,3 +1,5 @@
+const { recordDailyTaskProgressForUsers } = require('./dailyTaskHelper');
+
 const roomGames = new Map();
 
 function getInitialState(roomId) {
@@ -45,7 +47,20 @@ function registerTicTacToeHandlers(io, socket, db, admin) {
     });
 
     socket.on('tic_tac_toe_join', (data) => {
-        const { roomId, player, symbol } = data; // symbol: 'X' or 'O'
+        const { roomId, player, symbol } = data || {}; // symbol: 'X' or 'O'
+        if (!roomId || !player || !player.uid || (symbol !== 'X' && symbol !== 'O')) return;
+        if (socket.user && socket.user.uid && socket.user.uid !== player.uid) {
+            socket.emit('tic_tac_toe_error', { message: 'Unauthorized join attempt.' });
+            return;
+        }
+        if (socket.userId && socket.userId !== player.uid) {
+            socket.emit('tic_tac_toe_error', { message: 'Unauthorized join attempt.' });
+            return;
+        }
+        if (!socket.userId) {
+            socket.userId = player.uid;
+        }
+
         let gameState = roomGames.get(roomId);
         if (!gameState) {
             gameState = getInitialState(roomId);
@@ -90,7 +105,13 @@ function registerTicTacToeHandlers(io, socket, db, admin) {
     });
 
     socket.on('tic_tac_toe_make_move', (data) => {
-        const { roomId, index, uid } = data;
+        const { roomId, index, uid } = data || {};
+        if (!roomId || !uid || !Number.isInteger(index) || index < 0 || index > 8) return;
+        if ((socket.user && socket.user.uid && socket.user.uid !== uid) || (socket.userId && socket.userId !== uid)) {
+            socket.emit('tic_tac_toe_error', { message: 'Unauthorized move attempt.' });
+            return;
+        }
+
         let gameState = roomGames.get(roomId);
 
         if (!gameState || gameState.status !== 'playing') {
@@ -116,6 +137,13 @@ function registerTicTacToeHandlers(io, socket, db, admin) {
             gameState.status = 'finished';
             gameState.winner = result.winner;
             gameState.winningLine = result.winningLine;
+
+            const xUid = gameState.players['X']?.uid;
+            const oUid = gameState.players['O']?.uid;
+            if (xUid && oUid && xUid !== oUid) {
+                recordDailyTaskProgressForUsers(db, admin, [xUid, oUid], 'ticTacToeGames', 1, { maxCap: 1 })
+                    .catch(err => console.error('[DailyTasks] Tic Tac Toe task progress error:', err));
+            }
         } else {
             gameState.turn = gameState.turn === 'X' ? 'O' : 'X';
         }
@@ -124,7 +152,11 @@ function registerTicTacToeHandlers(io, socket, db, admin) {
     });
 
     socket.on('tic_tac_toe_leave', (data) => {
-        const { roomId, uid } = data;
+        const { roomId, uid } = data || {};
+        if (!roomId || !uid) return;
+        if ((socket.user && socket.user.uid && socket.user.uid !== uid) || (socket.userId && socket.userId !== uid)) {
+            return;
+        }
         let gameState = roomGames.get(roomId);
         if (!gameState) return;
 
