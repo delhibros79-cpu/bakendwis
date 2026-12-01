@@ -1489,7 +1489,7 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 { name: 'Headphones', type: 'packageGift', itemId: 'g22', amount: 1, weight: 3 },
                 { name: 'Suitcase', type: 'packageGift', itemId: 'g31', amount: 1, weight: 2 },
                 { name: 'Pancake', type: 'packageGift', itemId: 'g28', amount: 1, weight: 2 },
-                { name: 'Rich Boy (3d)', type: 'title', itemId: 'rich_boy', durationDays: 3, weight: 2 },
+                { name: 'Richie Rich (3d)', type: 'title', itemId: 'rich_boy', durationDays: 3, weight: 2 },
                 { name: 'Normal Chest', type: 'normalChest', amount: 1, weight: 3 },
                 { name: 'Advanced Chest', type: 'advancedChest', amount: 1, weight: 2 },
             ];
@@ -1506,7 +1506,7 @@ function setupFamilyRoutes(app, db, adminSdk) {
                 { name: 'Pancake', type: 'packageGift', itemId: 'g28', amount: 1, weight: 3 },
                 { name: 'Luxury Car', type: 'packageGift', itemId: 'g4', amount: 1, weight: 2 },
                 { name: 'Red Car', type: 'packageGift', itemId: 'g8', amount: 1, weight: 2 },
-                { name: 'Rich Boy (7d)', type: 'title', itemId: 'rich_boy', durationDays: 7, weight: 1 },
+                { name: 'Richie Rich (7d)', type: 'title', itemId: 'rich_boy', durationDays: 7, weight: 1 },
                 { name: 'Normal Chest', type: 'normalChest', amount: 1, weight: 2 },
                 { name: 'Advanced Chest', type: 'advancedChest', amount: 1, weight: 1 },
                 { name: 'Rare Chest', type: 'rareChest', amount: 1, weight: 1 },

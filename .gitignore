@@ -1,0 +1,12 @@
+# Sensitive credentials & keys
+serviceAccountKey.json
+*serviceAccount*.json
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# Dependencies & logs
+node_modules/
+*.log
